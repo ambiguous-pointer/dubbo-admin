@@ -292,6 +292,10 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 				// every later question in it would fail. Aborting gives up this
 				// turn's history (the gorm store deletes its messages), but the
 				// session stays usable and the answer still reaches the user.
+				//
+				// The degradation is flagged so hooks and usage auditing can tell
+				// this interaction apart from one whose history was kept.
+				interactionState.Degraded = true
 				rt.GetLogger().Error("react: failed to close turn, aborting the turn to keep the session usable",
 					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
 				return
@@ -397,7 +401,12 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			turnID = prepared.TurnID
 			interactionID = prepared.InteractionID
 		} else {
-			turnID, err = ra.messageStore.BeginTurn(parent, access, sessionID)
+			// Opening the turn is a store call too, so it takes its own budget.
+			// Without one a stalled store holds the interaction for as long as
+			// the caller is willing to wait.
+			beginCtx, cancelBegin := persistenceContext(parent)
+			turnID, err = ra.messageStore.BeginTurn(beginCtx, access, sessionID)
+			cancelBegin()
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to begin turn: %w", err)
 			}
@@ -422,7 +431,11 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			}
 			return nil, nil, fmt.Errorf("failed to record user message: %w", writeErr)
 		}
-		messages, err := ra.messageStore.ContextWindowForTurn(parent, access, sessionID, turnID, ra.contextWindowTurns)
+		// Loading the context window is a store call as well, so it takes its own
+		// budget instead of inheriting the caller's.
+		windowCtx, cancelWindow := persistenceContext(parent)
+		messages, err := ra.messageStore.ContextWindowForTurn(windowCtx, access, sessionID, turnID, ra.contextWindowTurns)
+		cancelWindow()
 		if err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), persistenceTimeout)
 			var abortErr error
