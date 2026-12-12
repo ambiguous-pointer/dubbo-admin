@@ -140,7 +140,7 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 		}
 		if state.Error != "" {
 			span.SetStatus(codes.Error, "operation failed")
-			recordException(span, state, exceptions)
+			recordException(span, state, exceptions, captureContent)
 		}
 		switch state.Event {
 		case EventInteractionEnd, EventIterationEnd, EventStageEnd, EventModelCallEnd, EventToolCallEnd:
@@ -231,7 +231,7 @@ func (r *exceptionRecorder) release(span trace.Span) {
 // and trace.EventOption only accepts attributes and a timestamp. The span
 // status is therefore left at Error, which is the fallback the GenAI
 // "Recording Errors" document prescribes.
-func recordException(span trace.Span, state State, exceptions *exceptionRecorder) {
+func recordException(span trace.Span, state State, exceptions *exceptionRecorder, captureContent string) {
 	if !span.IsRecording() {
 		return
 	}
@@ -250,10 +250,16 @@ func recordException(span trace.Span, state State, exceptions *exceptionRecorder
 	}
 	attrs := []attribute.KeyValue{
 		attribute.String("exception.type", exceptionType(state)),
-		// The message goes through the same sanitizer and the same bound as
-		// the other span strings: the baseline policy keeps the spans free of
-		// secrets, and the semantic conventions only ask for the message.
-		attribute.String("exception.message", safeSpanString(state.Error)),
+	}
+	// exception.message follows the content policy. A provider or tool error
+	// can echo request fragments or business strings, so under the default
+	// capture_content=none the event stays metadata-only: exception.type and
+	// the span status classify the failure without carrying its text. The
+	// message is a bounded, sanitized string only when content capture is
+	// enabled. The sanitizer alone is not enough here, because it masks
+	// secrets and does not remove the rest of a business error.
+	if captureContent != CaptureNone {
+		attrs = append(attrs, attribute.String("exception.message", safeSpanString(state.Error)))
 	}
 	// exception.stacktrace is deliberately not recorded. The hook only sees
 	// the error message, so a stack captured here would be the hook dispatch

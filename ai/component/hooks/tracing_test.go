@@ -155,7 +155,10 @@ func TestTracingHookRecordsGenAIExceptionEvent(t *testing.T) {
 	}
 	event := findSpanEvent(t, spans[0], "gen_ai.client.inference.exception")
 	assertEventAttribute(t, event, "exception.type", "example.ModelError")
-	assertEventAttribute(t, event, "exception.message", "model failed")
+	// The default policy is metadata-only. A provider or tool error can echo
+	// request fragments or business strings, so exception.message is omitted
+	// even though the sanitizer masks secrets.
+	assertNoEventAttribute(t, event, "exception.message")
 	assertSpanAttribute(t, spans[0].Attributes(), "error.type", "example.ModelError")
 	if spans[0].Status().Code != codes.Error {
 		t.Fatalf("span status = %v, want ERROR", spans[0].Status().Code)
@@ -167,6 +170,53 @@ func TestTracingHookRecordsGenAIExceptionEvent(t *testing.T) {
 	// must not end up with two exception events that say the same thing.
 	if countSpanEvents(spans[0], "exception") != 0 {
 		t.Fatalf("generic exception events = %d, want 0", countSpanEvents(spans[0], "exception"))
+	}
+}
+
+// exception.message follows the capture policy: it is omitted under the
+// default none policy and recorded, bounded and sanitized, when content
+// capture is enabled. The message is not safe metadata by itself, because a
+// provider or tool error can echo request fragments beyond the secrets the
+// sanitizer knows.
+func TestTracingHookRecordsExceptionMessageOnlyWithContentCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+		record bool
+	}{
+		{"none omits the message", CaptureNone, false},
+		{"truncated records the message", CaptureTruncated, true},
+		{"full records the message", CaptureFull, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+			manager := testManager()
+			if err := manager.Register(NewTracingRegistration(provider.Tracer("test"), tc.policy)); err != nil {
+				t.Fatalf("register tracing hook: %v", err)
+			}
+
+			modelCtx := manager.Emit(context.Background(), State{
+				Event: EventModelCallStart, Model: "test/model",
+			})
+			manager.Emit(modelCtx, State{
+				Event: EventModelCallEnd, Model: "test/model",
+				Error: "provider rejected token=message-secret-value", ErrorType: "example.ModelError",
+			})
+
+			spans := recorder.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("ended spans = %d, want 1", len(spans))
+			}
+			event := findSpanEvent(t, spans[0], "gen_ai.client.inference.exception")
+			assertEventAttribute(t, event, "exception.type", "example.ModelError")
+			if !tc.record {
+				assertNoEventAttribute(t, event, "exception.message")
+				return
+			}
+			assertEventAttribute(t, event, "exception.message", "provider rejected token=[REDACTED]")
+		})
 	}
 }
 
@@ -697,6 +747,15 @@ func assertEventAttribute(t *testing.T, event sdktrace.Event, key, want string) 
 		}
 	}
 	t.Fatalf("event %s is missing attribute %s in %v", event.Name, key, event.Attributes)
+}
+
+func assertNoEventAttribute(t *testing.T, event sdktrace.Event, key string) {
+	t.Helper()
+	for _, attr := range event.Attributes {
+		if string(attr.Key) == key {
+			t.Fatalf("event %s carries unexpected attribute %s=%q", event.Name, key, attr.Value.AsString())
+		}
+	}
 }
 
 func TestTracingSpecializedEventsKeepSpanOpenUntilEnd(t *testing.T) {
