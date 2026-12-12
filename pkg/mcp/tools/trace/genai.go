@@ -206,17 +206,7 @@ func BuildGenAISummary(spans []Span) *GenAISummary {
 		addString(providers, genAIAttribute(span.Attributes, genAIProviderName))
 		addString(models, genAIAttribute(span.Attributes, genAIRequestModel))
 		addString(models, genAIAttribute(span.Attributes, genAIResponseModel))
-		summary.InputTokens += genAIIntAttribute(span.Attributes, genAIUsageInputTokens)
-		summary.OutputTokens += genAIIntAttribute(span.Attributes, genAIUsageOutputTokens)
 	}
-	// The semantic conventions define the input and the output token counters
-	// only, there is no standard total token attribute. The total is therefore a
-	// derived value with a single definition: it always equals input plus output.
-	// A provider that reports the non standard gen_ai.usage.total_tokens only
-	// shows up as a reference value in the detail of a single call, it never
-	// takes part in the aggregate, so a consumer never has to choose between
-	// two definitions of the total.
-	summary.TotalTokens = summary.InputTokens + summary.OutputTokens
 	if !summary.Present {
 		return summary
 	}
@@ -237,6 +227,12 @@ func BuildGenAISummary(spans []Span) *GenAISummary {
 			inputTokens := genAIIntAttribute(span.Attributes, genAIUsageInputTokens)
 			outputTokens := genAIIntAttribute(span.Attributes, genAIUsageOutputTokens)
 			totalTokens := genAISpanTotalTokens(span.Attributes)
+			// Only model-call spans contribute to the aggregate. Agent and
+			// workflow spans often repeat the usage of their child model calls,
+			// so summing every span with gen_ai.* attributes would count the same
+			// tokens once on the parent and again on the model.
+			summary.InputTokens += inputTokens
+			summary.OutputTokens += outputTokens
 			summary.ModelCallCount++
 			if len(summary.ModelCalls) < maxGenAICalls {
 				summary.ModelCalls = append(summary.ModelCalls, GenAIModelCall{
@@ -286,6 +282,14 @@ func BuildGenAISummary(spans []Span) *GenAISummary {
 			}
 		}
 	}
+	// The semantic conventions define the input and the output token counters
+	// only, there is no standard total token attribute. The total is therefore a
+	// derived value with a single definition: it always equals input plus output.
+	// A provider that reports the non standard gen_ai.usage.total_tokens only
+	// shows up as a reference value in the detail of a single call, it never
+	// takes part in the aggregate, so a consumer never has to choose between
+	// two definitions of the total.
+	summary.TotalTokens = summary.InputTokens + summary.OutputTokens
 	return summary
 }
 

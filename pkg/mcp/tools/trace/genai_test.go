@@ -201,6 +201,35 @@ func TestBuildGenAISummaryDerivesAggregateTotalFromInputAndOutput(t *testing.T) 
 	}
 }
 
+func TestBuildGenAISummaryDoesNotDoubleCountAgentUsage(t *testing.T) {
+	// An agent span often repeats the usage of its child model calls. Only the
+	// model call may contribute, otherwise the trace total counts the same
+	// tokens once on the agent and again on the model.
+	summary := BuildGenAISummary([]Span{
+		genAISpan("01", map[string]string{
+			"gen_ai.operation.name":      "invoke_agent",
+			"gen_ai.agent.name":          "sre-agent",
+			"gen_ai.usage.input_tokens":  "100",
+			"gen_ai.usage.output_tokens": "20",
+		}),
+		genAISpan("02", map[string]string{
+			"gen_ai.operation.name":      "chat",
+			"gen_ai.request.model":       "gpt-4o",
+			"gen_ai.usage.input_tokens":  "100",
+			"gen_ai.usage.output_tokens": "20",
+		}),
+	})
+	if summary.AgentCount != 1 || summary.ModelCallCount != 1 {
+		t.Fatalf("unexpected call counts: %#v", summary)
+	}
+	if summary.InputTokens != 100 || summary.OutputTokens != 20 || summary.TotalTokens != 120 {
+		t.Fatalf("expected only the model call to contribute tokens, got %#v", summary)
+	}
+	if len(summary.ModelCalls) != 1 || summary.ModelCalls[0].TotalTokens != summary.TotalTokens {
+		t.Fatalf("expected the total to match the model call detail, got %#v", summary)
+	}
+}
+
 func TestBuildGenAISummaryDoesNotReadContentAttributes(t *testing.T) {
 	summary := BuildGenAISummary([]Span{
 		genAISpan("01", map[string]string{
