@@ -34,6 +34,23 @@ package skill
 
 import "fmt"
 
+// The names of the tools that serve the skill mechanism. The agent checks that
+// these tools are actually registered before it injects the skill rules into
+// the act prompt: rules that name an unavailable tool waste iterations.
+const (
+	// SearchSkillsToolName is the name of the catalog retrieval tool.
+	SearchSkillsToolName = "search_skills"
+	// LoadSkillToolName is the name of the tool that reads a skill body.
+	LoadSkillToolName = "load_skill"
+	// ReadSkillFileToolName is the name of the tool that reads a reference file.
+	ReadSkillFileToolName = "read_skill_file"
+)
+
+// ToolNames returns the names of the tools the skill rules refer to.
+func ToolNames() []string {
+	return []string{SearchSkillsToolName, LoadSkillToolName, ReadSkillFileToolName}
+}
+
 // Source identifiers. They double as the priority order of the sources: a
 // source declared earlier in the configuration wins over a later one with the
 // same skill name.

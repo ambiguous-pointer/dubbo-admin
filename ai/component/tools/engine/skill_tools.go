@@ -26,11 +26,12 @@ import (
 	"github.com/firebase/genkit/go/genkit"
 )
 
-// The names of the skill tools.
+// The names of the skill tools. They are aliases so that the agent and the
+// engine cannot disagree about which tools the skill rules refer to.
 const (
-	SearchSkillsTool  string = "search_skills"
-	LoadSkillTool     string = "load_skill"
-	ReadSkillFileTool string = "read_skill_file"
+	SearchSkillsTool  string = compSkill.SearchSkillsToolName
+	LoadSkillTool     string = compSkill.LoadSkillToolName
+	ReadSkillFileTool string = compSkill.ReadSkillFileToolName
 )
 
 // SearchSkillsInput is the input of the retrieval tool.
