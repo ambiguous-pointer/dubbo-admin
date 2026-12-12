@@ -107,6 +107,20 @@ auditing and is not provided by this component. Configuring the previous
 `truncated` or `full` values now fails validation at startup; `hooks.schema.json`
 also constrains the field to `none`.
 
+The same policy governs `exception.message` on the GenAI exception events. Under
+`capture_content: none` a failing model, tool, or agent span records only
+`exception.type` (plus the span status and `error.type`). A provider or tool
+error can echo request fragments or business strings, and the baseline
+Sanitizer only masks recognized secrets, so the message is recorded only when
+content capture is enabled. `exception.stacktrace` is never recorded; the hook
+only sees the error text, so a stack captured at this boundary would not
+identify where the failure happened.
+
+The GenAI operation spans (`chat`, `execute_tool`, `invoke_agent`) record their
+operation-specific exception event only. The standard `exception` event is
+reserved for the spans that are not GenAI operations (iteration and stage), so
+a failure is reported exactly once and is not duplicated for compatibility.
+
 `capture_reasoning` is an independent axis that controls only the model
 reasoning (thinking) content carried inside the message parts, which the
 OpenTelemetry generative AI conventions model as a `reasoning` part of
@@ -119,6 +133,11 @@ OpenTelemetry generative AI conventions model as a `reasoning` part of
 | `truncated` / `full` | `none` | Messages are exported without any reasoning part |
 | `truncated` / `full` | `truncated` | Reasoning parts are kept, their content is truncated |
 | `truncated` / `full` | `full` | Reasoning parts are kept verbatim |
+
+Only the first row is reachable today: `capture_content` validates to `none`,
+so the `truncated` / `full` rows describe the reserved policy for the
+controlled diagnostic channel. `capture_reasoning` is accepted but logs a
+startup warning and has no effect while `capture_content` is `none`.
 
 The reasoning policy is applied before the overall content truncation, so
 removing the reasoning parts also frees the content budget.

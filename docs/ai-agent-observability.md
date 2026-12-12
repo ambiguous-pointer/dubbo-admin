@@ -57,7 +57,7 @@ hooks:
       protocol: grpc                       # grpc | http/protobuf
       service_name: dubbo-admin-ai        # 后端里显示的服务名
       sample_ratio: 1.0                   # 开发/测试保持 1.0
-      capture_content: none                # none | truncated | full
+      capture_content: none                # 固定为 none；内容诊断需 ADR 0002 的受控通道
       capture_reasoning: none             # none | truncated | full（新增）
 ```
 
@@ -74,24 +74,26 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 
 ### 3.2 两个采集开关是**正交**的
 
+> **当前固定值**：`capture_content` 被 schema（`const: none`）和 `TracingSpec.validate()` 固定为 `none`，配置成 `truncated` / `full` 会在启动时报错。下表中 `truncated` / `full` 两列描述的是 ADR 0002 的受控诊断通道打开后的保留语义，**不是当前可用的配置值**。
+
 | `capture_content` | `capture_reasoning` | 效果 |
 | --- | --- | --- |
-| `none` | 任意 | **完全不发**任何内容属性（提示词、工具入参/返回、思考过程都没有） |
-| `truncated` / `full` | `none` | 发消息内容，但**不含思考过程** |
-| `truncated` / `full` | `truncated` | 发消息内容，思考过程**截断**保留 |
-| `truncated` / `full` | `full` | 发消息内容，思考过程**原样**保留 |
+| `none` | 任意 | **完全不发**任何内容属性（提示词、工具入参/返回、思考过程都没有）；当前只有这一行可用 |
+| `truncated` / `full` | `none` | 发消息内容，但**不含思考过程**（受控通道打开后才可用） |
+| `truncated` / `full` | `truncated` | 发消息内容，思考过程**截断**保留（受控通道打开后才可用） |
+| `truncated` / `full` | `full` | 发消息内容，思考过程**原样**保留（受控通道打开后才可用） |
 
 **为什么拆成两个开关**：它们是两类不同的风险。提示词与工具入参/返回值是**业务数据**（可能含用户标识、订单信息）；模型思考过程是另一类内容，敏感度与用途都不同。合成一个开关，就没法做到「开发期要盯思考过程、生产期要把它藏起来」的同时不误开业务数据。
 
-**建议**：
+**建议**（受控通道打开后的目标配置；当前所有环境都只能配置 `capture_content: none`，因此实际不会采集任何内容）：
 
-| 环境 | `capture_content` | `capture_reasoning` |
+| 环境 | `capture_content`（受控通道打开后） | `capture_reasoning` |
 | --- | --- | --- |
 | 本地开发 / 调试 | `truncated` 或 `full` | `truncated` 或 `full` |
 | 测试环境 | `truncated` | `none` |
 | 生产环境 | `none`（默认） | `none`（默认） |
 
-默认两个开关都是 `none`——**默认情况下链路里不存在任何明文提示词**，这是刻意的隐私保护。
+默认两个开关都是 `none`，且 `capture_content` 当前只接受 `none`——**链路里不存在任何明文提示词或工具数据**，这是刻意的隐私保护。`capture_reasoning` 即使配成 `truncated` / `full`，在 `capture_content: none` 期间也不会生效（启动时会打一条警告），因为 reasoning 内容同样属于内容属性。
 
 ### 3.3 思考过程的内容从哪来
 
@@ -132,7 +134,11 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 >
 > 拆分是**按操作记录**的：模型调用失败记 `gen_ai.client.inference.exception`，工具调用失败记 `gen_ai.execute_tool.exception`，交互（agent）失败记 `gen_ai.invoke_agent.exception`。操作专属事件**替代**通用 `exception` 事件，每个失败的 span 恰好一条异常事件；只有 iteration / stage 这类不是 GenAI 操作的 span 才用标准 `exception` 事件。
 >
+> **兼容性决定：不再额外发标准 `exception` 事件。** 规范要求操作专属事件替代通用事件；同一个失败同时发两份会让按事件名聚合的后端重复计数。若后端只识别标准 `exception`，请以 span status = Error、`error.type` 和操作专属事件的 `exception.type` 为准。
+>
 > 异常事件**不记 `exception.stacktrace`**：hook 只看得到错误消息，在 hook 边界采到的栈对每一次失败都一样，说不出失败发生在哪里。规范里该属性是 Recommended，缺失不违规；分类信息由 `exception.type` 与 span 状态承担。
+>
+> `exception.message` 跟随内容采集策略。`capture_content` 固定为 `none` 时，异常事件**只带 `exception.type`**：provider / 工具错误文本可能回显请求片段或业务字符串，Sanitizer 只保证掩掉识别出的密钥，不能把整段错误当作安全元数据；只有内容采集开启（ADR 0002 的受控通道）后，才记录经过掩码和长度限制的 `exception.message`。
 
 **span 命名**也遵循规范，所以后端能直接把它读成 Agent 结构：
 
@@ -166,13 +172,13 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | 我想知道… | 去哪看 |
 | --- | --- |
 | 某次会话的**全过程** | 用 `gen_ai.conversation.id`（Langfuse 里就是 Session ID）过滤 |
-| **这一轮聊了什么、答了什么** | `invoke_agent` span 上的 `gen_ai.input.messages` / `gen_ai.output.messages`（需开 `capture_content`）——Langfuse 的 trace Input / Output 就是取自这里 |
+| **这一轮聊了什么、答了什么** | `invoke_agent` span 上的 `gen_ai.input.messages` / `gen_ai.output.messages`（默认不采集：`capture_content` 固定为 `none`；内容需 ADR 0002 的受控诊断通道）——Langfuse 的 trace Input / Output 就是取自这里 |
 | Agent **怎么发起调用** | span 层级树：interaction → iteration → stage → model_call / tool_call |
 | **用了哪些 tools** | `gen_ai.tool.name` + span 名 `execute_tool <tool>` |
-| 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（需开 `capture_content`） |
-| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需开 `capture_reasoning`；但 `capture_content` 被锁成 `none` 期间不会有内容，见第 7 节「内容不采集」） |
-| **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（需开 `capture_content`） |
-| **哪里失败了、为什么** | span 状态 + `error.type` + 对应操作的异常事件（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）的 `exception.type` / `exception.message` |
+| 工具的**入参与返回值** | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`（默认不采集：`capture_content` 固定为 `none`；内容需 ADR 0002 的受控诊断通道） |
+| **思考过程** | `gen_ai.output.messages` 里的 `type: "reasoning"` part（需同时开启内容采集与 `capture_reasoning`；当前 `capture_content` 被锁成 `none`，因此不会有内容，见第 7 节「内容不采集」） |
+| **输入输出** | `gen_ai.input.messages` / `gen_ai.output.messages`（默认不采集：`capture_content` 固定为 `none`；内容需 ADR 0002 的受控诊断通道） |
+| **哪里失败了、为什么** | span 状态 + `error.type` + 对应操作的异常事件（`gen_ai.client.inference.exception` / `gen_ai.execute_tool.exception` / `gen_ai.invoke_agent.exception`）的 `exception.type`（默认 `capture_content: none` 时不带 `exception.message`；该属性需内容采集开启） |
 | **模型与 token / 成本** | `gen_ai.request.model` + `gen_ai.usage.*`（成本由后端按价格表算） |
 | 有没有**走降级 / 兜底** | `agent.degraded` / `agent.fallback.used` / `agent.fallback.reason` |
 
@@ -206,7 +212,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64(publicKey:secretK
 | **span 事件无法表达 severity** | GenAI 异常事件规范要求 severity 为 WARN(13)，但 OTel Go SDK 的 span 事件结构里没有 severity 字段，且 `trace.EventOption` 无法在包外实现。当前用 span status = Error 兜底。 |
 | **总量口径只有一种** | 规范只定义输入与输出两个 token 属性，总量是两者之和。provider 自报的非规范 `gen_ai.usage.total_tokens` 只保留在单次调用明细里，不参与汇总。 |
 | **成本不在 Admin 侧计算** | Admin 只给出「模型名 + token 数」，成本由企业自己的 API 网关或后端平台核算。 |
-| **内容不采集** | `capture_content` 被上游 #1594 的敏感数据边界**固定**为 `none`（schema 里是 `const`，配置成别的值启动即报错），`capture_reasoning` 默认也是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。 |
+| **内容不采集** | `capture_content` 被上游 #1594 的敏感数据边界**固定**为 `none`（schema 里是 `const`，配置成别的值启动即报错），`capture_reasoning` 默认也是 `none`。**看不到**提示词与思考过程是默认行为，不是故障。异常事件同样遵守该边界：默认只带 `exception.type`，不记录 `exception.message`。 |
 | **思考内容由适配层补齐，且只在策略允许时注入** | genkit v1.2.0 的 `compat_oai` 插件不把 OpenAI 兼容响应的 `reasoning_content` 映射成 `ai.NewReasoningPart`，所以本实现在适配层补上：`ai/component/models/reasoning.go` 的 middleware 读出响应里的 `reasoning_content`，`reasoningModel` 把它作为 reasoning part 追加到消息上，采集策略才有内容可过滤。追加受 hooks 组件的 `capture_reasoning` 策略约束：只有 `truncated` / `full` 才把 reasoning part 注入 `ModelResponse`，`none`（默认）或 tracing 关闭时**根本不注入**——`contentScrubbingExporter` 只保护它自己安装的 TracerProvider，不注入才能保证其他 Genkit 消费者（开发 trace store、其他 SpanProcessor）看不到原文。 |
 | **Genkit 自身的 span 由导出器兜底** | `otel.SetTracerProvider` 让 genkit 与本实现共用同一个导出 provider，而 genkit v1.2.0 的 `core/tracing` 会直接在 span 上写 `genkit:input` / `genkit:output`，不经过 Manager 的采集策略。`ai/component/hooks/exporter.go` 的 `contentScrubbingExporter` 在导出边界上处理这两个属性：内容采集关闭时整个丢弃，开启时按策略过滤 reasoning 部分并按预算截断。 |
 
