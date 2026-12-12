@@ -60,6 +60,15 @@
             "minLength": 1
           }
         },
+        "validation_allowlist": {
+          "type": "array",
+          "default": [],
+          "description": "Skill names whose sensitive-content findings are logged as warnings instead of failing validation. Structural checks (parsing, name/directory agreement, reference paths) still apply. Applies to every source; without it, a curated skill with findings fails initialization and a user-level one is skipped.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "catalog_mode": {
           "type": "string",
           "enum": [

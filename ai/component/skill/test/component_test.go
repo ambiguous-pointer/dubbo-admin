@@ -279,3 +279,24 @@ func TestSkillComponentFactory(t *testing.T) {
 		t.Errorf("Name() = %q, want %q", component.Name(), "skill")
 	}
 }
+
+func TestSkillComponentValidationAllowlistLoadsACuratedSkill(t *testing.T) {
+	root := t.TempDir()
+	writeSkillWithBody(t, root, "leaky", "Use when the curated skill leaks.", "Set password: hunter2 before retrying.")
+
+	spec := compSkill.Spec{
+		CustomerPaths:       []string{root},
+		ValidationAllowlist: []string{"leaky"},
+	}
+	spec.ApplyDefaults()
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("Validate() error: %v", err)
+	}
+	component := compSkill.NewComponent(spec)
+	if err := component.Init(runtime.NewRuntime()); err != nil {
+		t.Fatalf("Init() error = %v, want the allowlisted skill loaded", err)
+	}
+	if _, ok := component.GetCatalog().Get("leaky"); !ok {
+		t.Fatalf("the allowlisted skill is missing: %+v", component.GetCatalog().List())
+	}
+}

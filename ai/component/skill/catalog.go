@@ -42,13 +42,26 @@ var allowedReferenceExtensions = map[string]bool{
 	".txt": true,
 }
 
+// CatalogOptions configures the checks the catalog applies after discovery.
+type CatalogOptions struct {
+	// Policy is the sensitive-content policy applied when a reference file is
+	// read. The zero value is the strict policy.
+	Policy ContentPolicy
+	// ValidationAllowlist names the skills whose sensitive-content findings
+	// are tolerated. Their findings are still logged, both at startup and when
+	// a reference file is read.
+	ValidationAllowlist []string
+}
+
 // catalog is the in-memory view of every source of skills.
 type catalog struct {
-	mu      sync.RWMutex
-	sources []Source
-	entries map[string]catalogEntry
-	names   []string
-	index   *index
+	mu        sync.RWMutex
+	sources   []Source
+	entries   map[string]catalogEntry
+	names     []string
+	index     *index
+	policy    ContentPolicy
+	allowlist validationAllowlist
 }
 
 // catalogEntry keeps the reading coordinates of a skill next to it. The
@@ -60,15 +73,26 @@ type catalogEntry struct {
 	source Source
 }
 
-// NewCatalog returns a catalog over the given sources. The sources are scanned
-// in priority order: the first source that offers a skill name wins.
+// NewCatalog returns an empty catalog over the given sources. Call Refresh to
+// scan the sources; a catalog that has not been refreshed lists no skills. The
+// sources are scanned in priority order: the first source that offers a skill
+// name wins.
 func NewCatalog(sources ...Source) Catalog {
+	return NewCatalogWithOptions(CatalogOptions{}, sources...)
+}
+
+// NewCatalogWithOptions returns an empty catalog over the given sources with
+// the given runtime options. Call Refresh to scan the sources.
+func NewCatalogWithOptions(options CatalogOptions, sources ...Source) Catalog {
 	sorted := make([]Source, len(sources))
 	copy(sorted, sources)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Priority() < sorted[j].Priority() })
-	c := &catalog{sources: sorted, entries: map[string]catalogEntry{}}
-	_ = c.rebuild()
-	return c
+	return &catalog{
+		sources:   sorted,
+		entries:   map[string]catalogEntry{},
+		policy:    options.Policy,
+		allowlist: newValidationAllowlist(options.ValidationAllowlist),
+	}
 }
 
 // Refresh rescans the sources and rebuilds the index.
@@ -203,14 +227,16 @@ func readLimitedFile(fsys fs.FS, name string, max int64) ([]byte, error) {
 }
 
 // openSkillFS returns a file system and the directory of the skill inside it.
-// A directory source is rooted at the skill directory itself, so a reference
-// path cannot escape it with a symbolic link. The caller must call closeFS.
+// The skill's own Dir is authoritative: a built-in skill may live in a
+// directory whose name differs from its frontmatter name. A directory source
+// is rooted at the skill directory itself, so a reference path cannot escape
+// it with a symbolic link. The caller must call closeFS.
 func openSkillFS(source Source, skill Skill) (fs.FS, string, func() error, error) {
 	switch s := source.(type) {
 	case *EmbeddedSource:
-		return s.fsys, path.Join(s.root, skill.Name), func() error { return nil }, nil
+		return s.fsys, skill.Dir, func() error { return nil }, nil
 	case *DirSource:
-		root, err := os.OpenRoot(filepath.Join(s.root, skill.Name))
+		root, err := os.OpenRoot(skill.Dir)
 		if err != nil {
 			return nil, "", nil, err
 		}

@@ -44,9 +44,22 @@ spec:
   # sensitive-content finding. The allowlist applies to every source.
   # allowed_private_cidrs:
   #   - 10.96.0.0/12
+  # Skill names whose sensitive-content findings are accepted by the operator.
+  # A named skill is loaded and its findings are logged as warnings; parsing,
+  # the name/directory check and every reference check still apply, and the
+  # allowlist applies to every source. Runtime reads of an allowlisted skill's
+  # reference files are also served with a warning instead of being refused.
+  # validation_allowlist:
+  #   - legacy-architecture-manual
   # A skill whose content fails validation is fatal for the built-in,
   # enterprise and customer sources; a user-level skill that fails validation
-  # is logged at ERROR and skipped.
+  # is logged at ERROR and skipped. A skill named in validation_allowlist is
+  # loaded with warnings instead.
+  #
+  # The skill tools are internal tools: the tools component must have
+  # enable_internal_tools: true for search_skills, load_skill and
+  # read_skill_file to be registered. Without them the agent omits the skill
+  # rules from the act prompt and logs a warning at startup.
   # auto keeps the catalog in the prompt while it is small and switches to the
   # retrieval tool once it grows.
   catalog_mode: auto

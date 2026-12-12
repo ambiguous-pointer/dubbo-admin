@@ -28,6 +28,17 @@ import (
 	"testing"
 )
 
+// mustCatalog builds a catalog over the sources and scans them once. A scan
+// failure is fatal for the test.
+func mustCatalog(t *testing.T, sources ...Source) Catalog {
+	t.Helper()
+	catalog := NewCatalog(sources...)
+	if err := catalog.Refresh(); err != nil {
+		t.Fatalf("Refresh() error: %v", err)
+	}
+	return catalog
+}
+
 // writeSkillDir creates a skill directory with the given name, description
 // and body, and returns the directory.
 func writeSkillDir(t *testing.T, root, name, description, body string) string {
@@ -50,7 +61,7 @@ func TestCatalogMergesSourcesByPriority(t *testing.T) {
 	writeSkillDir(t, customer, "shared-name", "Use when the customer environment applies.", "customer body")
 	writeSkillDir(t, customer, "customer-only", "Use when only the customer has this.", "customer only body")
 
-	catalog := NewCatalog(
+	catalog := mustCatalog(t,
 		NewDirSource(enterprise, SourceEnterprise, 0),
 		NewDirSource(customer, SourceCustomer, 1),
 	)
@@ -82,7 +93,7 @@ func TestCatalogLogsAnOverriddenSkill(t *testing.T) {
 	writeSkillDir(t, enterprise, "shared-name", "Use when the enterprise manual applies.", "enterprise body")
 	writeSkillDir(t, customer, "shared-name", "Use when the customer environment applies.", "customer body")
 
-	NewCatalog(
+	mustCatalog(t,
 		NewDirSource(enterprise, SourceEnterprise, 0),
 		NewDirSource(customer, SourceCustomer, 1),
 	)
@@ -96,7 +107,7 @@ func TestCatalogKeepsBuiltInSkillsAsTheLowestPriority(t *testing.T) {
 	customer := t.TempDir()
 	writeSkillDir(t, customer, "dubbo-cluster-bootstrap", "Use when the deployment overrides a built-in skill.", "customer body")
 
-	catalog := NewCatalog(
+	catalog := mustCatalog(t,
 		NewDirSource(customer, SourceCustomer, 0),
 		NewEmbeddedSource(),
 	)
@@ -114,7 +125,7 @@ func TestCatalogKeepsBuiltInSkillsAsTheLowestPriority(t *testing.T) {
 }
 
 func TestCatalogServesTheBuiltInSkills(t *testing.T) {
-	catalog := NewCatalog(NewEmbeddedSource())
+	catalog := mustCatalog(t, NewEmbeddedSource())
 	skills := catalog.List()
 	if len(skills) == 0 {
 		t.Fatal("the built-in skills are missing")
@@ -180,7 +191,7 @@ func TestCatalogIgnoresHiddenDirectories(t *testing.T) {
 		t.Fatalf("write hidden skill: %v", err)
 	}
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	skills := catalog.List()
 	if len(skills) != 1 || skills[0].Name != "active" {
 		t.Fatalf("List() = %+v, want only the active skill", skills)
@@ -191,7 +202,7 @@ func TestCatalogRefreshPicksUpNewSkills(t *testing.T) {
 	root := t.TempDir()
 	writeSkillDir(t, root, "first", "Use when only the first skill exists.", "body")
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	if len(catalog.List()) != 1 {
 		t.Fatalf("List() = %+v, want one skill", catalog.List())
 	}
@@ -209,7 +220,7 @@ func TestCatalogListIsSorted(t *testing.T) {
 	writeSkillDir(t, root, "zebra", "Use when the name sorts last.", "body")
 	writeSkillDir(t, root, "alpha", "Use when the name sorts first.", "body")
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	skills := catalog.List()
 	if len(skills) != 2 || skills[0].Name != "alpha" || skills[1].Name != "zebra" {
 		t.Fatalf("List() = %+v, want the skills sorted by name", skills)
@@ -217,7 +228,7 @@ func TestCatalogListIsSorted(t *testing.T) {
 }
 
 func TestCatalogMissingDirectoryIsEmpty(t *testing.T) {
-	catalog := NewCatalog(NewDirSource(filepath.Join(t.TempDir(), "absent"), SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(filepath.Join(t.TempDir(), "absent"), SourceCustomer, 0))
 	if len(catalog.List()) != 0 {
 		t.Fatalf("List() = %+v, want no skills", catalog.List())
 	}
@@ -234,13 +245,24 @@ func TestCatalogReadFile(t *testing.T) {
 		t.Fatalf("write reference: %v", err)
 	}
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	content, err := catalog.ReadFile("with-reference", "references/detail.md")
 	if err != nil {
 		t.Fatalf("ReadFile() error: %v", err)
 	}
 	if string(content) != "the detail" {
 		t.Errorf("ReadFile() = %q, want %q", content, "the detail")
+	}
+}
+
+func TestCatalogReadsABuiltinReferenceFromTheSkillDirectory(t *testing.T) {
+	catalog := mustCatalog(t, NewEmbeddedSource())
+	content, err := catalog.ReadFile("dubbo-cluster-bootstrap", "references/logging.md")
+	if err != nil {
+		t.Fatalf("ReadFile() error: %v", err)
+	}
+	if len(content) == 0 {
+		t.Fatal("ReadFile() returned no content for the built-in reference")
 	}
 }
 
@@ -251,7 +273,7 @@ func TestCatalogReadFileRejectsUnsafePaths(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	tests := []struct {
 		name    string
 		path    string
@@ -275,7 +297,7 @@ func TestCatalogReadFileRejectsUnsafePaths(t *testing.T) {
 }
 
 func TestCatalogReadFileRejectsAnUnknownSkill(t *testing.T) {
-	catalog := NewCatalog(NewEmbeddedSource())
+	catalog := mustCatalog(t, NewEmbeddedSource())
 	if _, err := catalog.ReadFile("no-such-skill", "references/detail.md"); err == nil {
 		t.Fatal("ReadFile() accepted an unknown skill")
 	}
@@ -318,7 +340,7 @@ func TestCatalogReadFileAcceptsTheSizeLimit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "limit.md"), content, 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	got, err := catalog.ReadFile("at-limit", "limit.md")
 	if err != nil {
 		t.Fatalf("ReadFile() error: %v", err)

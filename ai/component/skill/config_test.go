@@ -109,6 +109,14 @@ func TestSpecValidateRejectsAMalformedPrivateCIDR(t *testing.T) {
 	}
 }
 
+func TestSpecValidateRejectsABlankValidationAllowlistEntry(t *testing.T) {
+	spec := Spec{ValidationAllowlist: []string{"  "}}
+	err := spec.Validate()
+	if err == nil || !strings.Contains(err.Error(), "validation_allowlist") {
+		t.Fatalf("Validate() error = %v, want a validation_allowlist error", err)
+	}
+}
+
 func TestSpecContentPolicyParsesTheAllowlist(t *testing.T) {
 	spec := Spec{AllowedPrivateCIDRs: []string{"10.96.0.0/12", "not-a-cidr"}}
 	policy := spec.contentPolicy()

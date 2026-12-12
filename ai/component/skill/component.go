@@ -94,8 +94,12 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 		return nil
 	}
 	sources := c.spec.sources()
-	c.configureSources(sources, rt.GetLogger())
-	catalog := NewCatalog(sources...)
+	policy := c.spec.contentPolicy()
+	c.configureSources(sources, rt.GetLogger(), policy)
+	catalog := NewCatalogWithOptions(CatalogOptions{
+		Policy:              policy,
+		ValidationAllowlist: c.spec.ValidationAllowlist,
+	}, sources...)
 	if err := catalog.Refresh(); err != nil {
 		return fmt.Errorf("failed to build the skill catalog: %w", err)
 	}
@@ -107,17 +111,20 @@ func (c *Component) Init(rt *runtime.Runtime) error {
 	return nil
 }
 
-// configureSources applies the runtime logger and the deployment's
-// sensitive-content policy to the sources that read skill assets.
-func (c *Component) configureSources(sources []Source, logger *slog.Logger) {
-	policy := c.spec.contentPolicy()
+// configureSources applies the runtime logger, the deployment's
+// sensitive-content policy and the validation allowlist to the sources that
+// read skill assets.
+func (c *Component) configureSources(sources []Source, logger *slog.Logger, policy ContentPolicy) {
 	for _, source := range sources {
 		switch s := source.(type) {
 		case *DirSource:
 			s.logger = logger
 			s.policy = policy
+			s.SetValidationAllowlist(c.spec.ValidationAllowlist)
 		case *EmbeddedSource:
+			s.logger = logger
 			s.policy = policy
+			s.SetValidationAllowlist(c.spec.ValidationAllowlist)
 		}
 	}
 }

@@ -73,6 +73,14 @@ type Spec struct {
 	// An address inside one of these ranges is not a sensitive-content
 	// finding. The allowlist applies to every source.
 	AllowedPrivateCIDRs []string `yaml:"allowed_private_cidrs,omitempty"`
+	// ValidationAllowlist names skills whose sensitive-content findings are
+	// logged as warnings instead of failing discovery. It is an explicit
+	// operator decision for curated prose that trips the heuristic detector
+	// (for example a skill that explains how a "token: value" line is
+	// structured). Structural checks (parsing, name/directory agreement and
+	// reference paths) still apply to an allowlisted skill, and the findings
+	// are still re-checked when a reference file is read at runtime.
+	ValidationAllowlist []string `yaml:"validation_allowlist,omitempty"`
 	// CatalogMode selects how the catalog reaches the agent.
 	CatalogMode string `yaml:"catalog_mode,omitempty"`
 	// InlineThreshold is the catalog size at which the automatic mode stops
@@ -135,6 +143,11 @@ func (s *Spec) Validate() error {
 		}
 		if _, _, err := net.ParseCIDR(strings.TrimSpace(raw)); err != nil {
 			return fmt.Errorf("allowed_private_cidrs entry %q is not a CIDR: %w", raw, err)
+		}
+	}
+	for _, raw := range s.ValidationAllowlist {
+		if strings.TrimSpace(raw) == "" {
+			return fmt.Errorf("validation_allowlist must not contain blank entries")
 		}
 	}
 	return nil

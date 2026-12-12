@@ -27,7 +27,7 @@ func TestSearchMatchesASymptom(t *testing.T) {
 	writeSkillDir(t, root, "dns-failure", "Use when CoreDNS resolution fails and the pod cannot reach a sibling service.", "body")
 	writeSkillDir(t, root, "disk-pressure", "Use when a PVC stays pending because the node is under disk pressure.", "body")
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	candidates := catalog.Search("CoreDNS 解析失败", 5)
 	if len(candidates) == 0 {
 		t.Fatal("the symptom did not match any skill")
@@ -42,7 +42,7 @@ func TestSearchPrefersTheNamedSkill(t *testing.T) {
 	writeSkillDir(t, root, "network-policy", "Use when a connection times out between two namespaces.", "body")
 	writeSkillDir(t, root, "storage-mount", "Use when a volume cannot be mounted by the pod.", "body")
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	candidates := catalog.Search("network-policy", 5)
 	if len(candidates) == 0 {
 		t.Fatal("the named skill was not found")
@@ -56,7 +56,7 @@ func TestSearchIgnoresAnUnrelatedQuestion(t *testing.T) {
 	root := t.TempDir()
 	writeSkillDir(t, root, "dns-failure", "Use when CoreDNS resolution fails.", "body")
 
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	candidates := catalog.Search("how do I configure the dubbo admin console port", 5)
 	for _, candidate := range candidates {
 		if candidate.Name == "dns-failure" {
@@ -70,7 +70,7 @@ func TestSearchTruncatesToTopK(t *testing.T) {
 	for _, name := range []string{"one", "two", "three", "four"} {
 		writeSkillDir(t, root, name, "Use when the shared symptom applies to the "+name+" case.", "body")
 	}
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	candidates := catalog.Search("shared symptom", 2)
 	if len(candidates) != 2 {
 		t.Fatalf("Search() returned %d candidates, want 2", len(candidates))
@@ -80,14 +80,14 @@ func TestSearchTruncatesToTopK(t *testing.T) {
 func TestSearchWithAnEmptyQuery(t *testing.T) {
 	root := t.TempDir()
 	writeSkillDir(t, root, "dns-failure", "Use when CoreDNS resolution fails.", "body")
-	catalog := NewCatalog(NewDirSource(root, SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(root, SourceCustomer, 0))
 	if candidates := catalog.Search("   ", 5); len(candidates) != 0 {
 		t.Fatalf("Search() returned %+v, want no candidates", candidates)
 	}
 }
 
 func TestSearchOnAnEmptyCatalog(t *testing.T) {
-	catalog := NewCatalog(NewDirSource(t.TempDir(), SourceCustomer, 0))
+	catalog := mustCatalog(t, NewDirSource(t.TempDir(), SourceCustomer, 0))
 	if candidates := catalog.Search("anything", 5); len(candidates) != 0 {
 		t.Fatalf("Search() returned %+v, want no candidates", candidates)
 	}
