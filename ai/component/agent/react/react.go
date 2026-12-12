@@ -65,6 +65,10 @@ type ReActAgent struct {
 	contextWindowTurns int
 	callTimeout        time.Duration
 	bufferSize         int
+	temperature        float64
+	topP               float64
+	maxTokens          int
+	toolDescriptions   map[string]string
 	lifecycleMu        sync.Mutex
 	stopping           bool
 	active             map[string]context.CancelFunc
@@ -155,6 +159,19 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		bufferSize:         max(spec.ChannelBufferSize, 1),
 		templateWarnings:   &templateWarningSet{seen: map[string]struct{}{}},
 	}
+	ra.temperature = spec.Temperature
+	ra.topP = spec.TopP
+	ra.maxTokens = spec.MaxTokens
+	ra.toolDescriptions = make(map[string]string, len(toolRefs))
+	for _, ref := range toolRefs {
+		tool := genkit.LookupTool(g, ref.Name())
+		if tool == nil {
+			continue
+		}
+		if definition := tool.Definition(); definition != nil && definition.Description != "" {
+			ra.toolDescriptions[ref.Name()] = definition.Description
+		}
+	}
 
 	var ok bool
 	ra.compilationStore, ok = messageStore.(conversationstore.CompilationStore)
@@ -187,6 +204,7 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 	interactionCtx = emitHook(ra.hookManager, interactionCtx, hooks.State{
 		Event:         hooks.EventInteractionStart,
 		InteractionID: interactionID,
+		Model:         ra.model,
 		SessionID:     sessionID,
 		Iteration:     0,
 		StartedAt:     interactionStartedAt,
@@ -225,6 +243,7 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 					SessionID:     sessionID,
 					Error:         hooks.ErrorMessage(interactionErr),
 					ErrorType:     hooks.ErrorType(interactionErr),
+					ErrorCode:     errorCode(interactionErr),
 					StartedAt:     interactionStartedAt,
 					EndedAt:       endedAt,
 				}
@@ -257,16 +276,30 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			endState := hooks.State{
 				Event:         hooks.EventInteractionEnd,
 				InteractionID: interactionID,
+				Model:         ra.model,
 				SessionID:     sessionID,
 				Error:         hooks.ErrorMessage(interactionErr),
 				ErrorType:     hooks.ErrorType(interactionErr),
+				ErrorCode:     errorCode(interactionErr),
 				StartedAt:     interactionStartedAt,
 				EndedAt:       endedAt,
 			}
-			if interactionState != nil && interactionState.Usage != nil {
-				endState.InputTokens = interactionState.Usage.InputTokens
-				endState.OutputTokens = interactionState.Usage.OutputTokens
-				endState.TotalTokens = interactionState.Usage.TotalTokens
+			if interactionState != nil {
+				// The agent span closes here, so this is the only point where
+				// the whole conversation and the final answer are both known.
+				// Backends read the trace input and output from the trace root,
+				// so they are attached to the span that closes it.
+				endState = withHookInput(ra.hookManager, hooks.EventInteractionEnd, "", endState, func() any {
+					return genAIInputMessages(interactionState.Conversation)
+				})
+				endState = withHookOutput(ra.hookManager, hooks.EventInteractionEnd, "", endState, func() any {
+					return genAIAssistantMessages(interactionState.Answer)
+				})
+				if interactionState.Usage != nil {
+					endState.InputTokens = interactionState.Usage.InputTokens
+					endState.OutputTokens = interactionState.Usage.OutputTokens
+					endState.TotalTokens = interactionState.Usage.TotalTokens
+				}
 			}
 			emitHook(ra.hookManager, interactionCtx, endState)
 			chans.Close()
@@ -299,6 +332,8 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		interactionState = &interactionTrace{
 			InteractionID: interactionID, Session: sessionID,
 			Model: ra.model, hookManager: ra.hookManager, Usage: &ai.GenerationUsage{},
+			Temperature: ra.temperature, TopP: ra.topP, MaxTokens: ra.maxTokens,
+			ToolDescriptions: ra.toolDescriptions,
 		}
 		usage, err := ra.run(ctx, chans, state, interactionState)
 		if err != nil {
