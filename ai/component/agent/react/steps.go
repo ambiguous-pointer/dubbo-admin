@@ -161,9 +161,6 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		messages = history.WindowMemory(s.Session)
 	}
-	// The agent span reports the conversation this call worked on, so the
-	// trace root shows the turn instead of an empty trace.
-	s.Conversation = messages
 	// The model call receives an ephemeral sanitized view of the messages.
 	// The canonical messages are never changed by it.
 	modelMessages, err := modelInputView(messages)
@@ -192,6 +189,12 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		executeOptions = []ai.PromptExecuteOption{ai.WithMessages(modelMessages...)}
 	}
+	// The agent span reports the input the model actually saw, so the trace
+	// root carries the same sanitized view as the model-call span instead of
+	// the canonical conversation. Keep this after the compiler branch: it
+	// replaces modelMessages with the rendered view, and recording the
+	// canonical messages here would leak the values the view redacts.
+	s.Conversation = modelMessages
 	// Model and tool deadlines are independent; cancellation still propagates.
 	resp, err := func() (*ai.ModelResponse, error) {
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)

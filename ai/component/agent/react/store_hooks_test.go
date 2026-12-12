@@ -179,6 +179,74 @@ func TestAgentSpanCarriesConversationAndAnswer(t *testing.T) {
 	}
 }
 
+// The root span and the model-call span have to report the same input: the
+// sanitized view the model actually receives. Recording the canonical
+// conversation on the root span leaked the raw values the model-input view
+// redacts, and the trace root disagreed with the model call it summarizes.
+func TestAgentSpanInputMatchesSanitizedModelInput(t *testing.T) {
+	const (
+		sessionID  = "sanitized-root-span"
+		userSecret = "user-secret-value"
+		toolSecret = "tool-secret-value"
+	)
+	ctx := context.Background()
+	recorder := tracetest.NewSpanRecorder()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(ctx) })
+	manager := hooks.NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := manager.Register(hooks.NewTracingRegistration(provider.Tracer("agent-span-input"), hooks.CaptureFull)); err != nil {
+		t.Fatal(err)
+	}
+
+	ra := testAgent(nil, 1, nil)
+	ra.hookManager = manager
+	ra.model = "test/model"
+	ra.bufferSize = 16
+	ra.actPrompt = &stubPrompt{resp: textResp("ok")}
+	ra.answerPrompt = ra.actPrompt
+	// A tool output already in the conversation exercises the structured
+	// redaction path, in addition to the free-text redaction of the user
+	// message below.
+	ra.GetMemory().AddHistory(sessionID, ai.NewMessage(ai.RoleModel, nil,
+		ai.NewTextPart(`{"tool_name":"lookup","result":{"password":"`+toolSecret+`"}}`)))
+
+	channels := ra.Interact(ctx, &schema.UserInput{Content: "查一下 order-service token=" + userSecret}, sessionID)
+	select {
+	case <-channels.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("interaction did not finish")
+	}
+
+	var agentInput, modelInput string
+	for _, span := range recorder.Ended() {
+		for _, attr := range span.Attributes() {
+			if string(attr.Key) != "gen_ai.input.messages" {
+				continue
+			}
+			switch span.Name() {
+			case "invoke_agent " + hooks.AgentName:
+				agentInput = attr.Value.AsString()
+			case "chat model":
+				modelInput = attr.Value.AsString()
+			}
+		}
+	}
+	if modelInput == "" {
+		t.Fatal("model call span has no gen_ai.input.messages")
+	}
+	if agentInput != modelInput {
+		t.Fatalf("agent span input differs from the model input:\nagent: %s\nmodel: %s", agentInput, modelInput)
+	}
+	for _, secret := range []string{userSecret, toolSecret} {
+		if strings.Contains(agentInput, secret) {
+			t.Fatalf("agent span input leaked %q: %s", secret, agentInput)
+		}
+	}
+	if !strings.Contains(agentInput, "[REDACTED]") {
+		t.Fatalf("agent span input carries no redaction marker: %s", agentInput)
+	}
+}
+
 // The agent span is the trace root, so it has to carry the answer the user
 // actually received — and nothing else. When the persistence of the final
 // answer fails the interaction ends in an error and the user never receives
