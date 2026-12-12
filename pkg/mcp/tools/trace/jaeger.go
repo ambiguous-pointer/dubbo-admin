@@ -701,6 +701,11 @@ func normalizeJaegerTrace(input jaegerTrace) *Trace {
 func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 	attributes, attributesTruncated := normalizeKeyValues(input.Tags, maxSpanAttributes)
 	for _, processTag := range process.Tags {
+		if isGenAIContentAttributeKey(processTag.Key) {
+			// A resource tag can repeat a span attribute name. Apply the same
+			// content policy before the "process." prefix hides the original key.
+			continue
+		}
 		key := "process." + processTag.Key
 		if _, exists := attributes[key]; exists {
 			continue
@@ -744,6 +749,11 @@ func normalizeJaegerSpan(input jaegerSpan, process jaegerProcess) Span {
 
 // normalizeKeyValues converts the provider tags into an attribute map.
 //
+// The Opt-In GenAI content attributes are dropped before the budget is applied:
+// their values may embed prompts, completions or tool payloads, which must never
+// reach a tool result. Dropping them also frees the budget for the attributes the
+// diagnosis actually reads.
+//
 // The diagnostic attributes are added first, so they survive the limit even when
 // the provider reported many more tags. Dropping one of them would silently
 // change the diagnosis: the analyzer reads the error classification, the failure
@@ -767,11 +777,17 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 		result[item.Key] = value
 	}
 	for _, item := range values {
+		if isGenAIContentAttributeKey(item.Key) {
+			continue
+		}
 		if isDiagnosticAttribute(item.Key) {
 			add(item)
 		}
 	}
 	for _, item := range values {
+		if isGenAIContentAttributeKey(item.Key) {
+			continue
+		}
 		if !isDiagnosticAttribute(item.Key) {
 			add(item)
 		}
@@ -781,7 +797,8 @@ func normalizeKeyValues(values []jaegerKeyValue, limit int) (map[string]string, 
 
 // isDiagnosticAttribute reports whether an attribute carries a fact the diagnosis
 // is derived from: the failure status, the error classification or a generative
-// AI convention.
+// AI convention. The Opt-In content attributes are not diagnostic; normalization
+// drops them before this check is reached.
 func isDiagnosticAttribute(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	switch normalized {
@@ -791,7 +808,7 @@ func isDiagnosticAttribute(key string) bool {
 		spanEventNameAttribute:
 		return true
 	}
-	return isGenAIAttributeKey(normalized)
+	return isGenAIAttributeKey(normalized) && !isGenAIContentAttributeKey(normalized)
 }
 
 func spanStatus(tags []jaegerKeyValue) (bool, string) {

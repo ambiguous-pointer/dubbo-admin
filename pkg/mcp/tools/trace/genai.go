@@ -66,7 +66,8 @@ const (
 const genAIUsageTotalTokens = "gen_ai.usage.total_tokens"
 
 // genAIContentAttributes hold prompts, completions and tool payloads. They are Opt-In
-// in the semantic conventions and may embed PII, so their values are never read.
+// in the semantic conventions and may embed PII, so their values are never read and
+// normalization drops the keys from every span and event it returns.
 var genAIContentAttributes = map[string]struct{}{
 	genAIInputMessages:     {},
 	genAIOutputMessages:    {},
@@ -337,6 +338,16 @@ func genAISpanTotalTokens(attributes map[string]string) int {
 
 func isGenAIAttributeKey(key string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), genAIPrefix)
+}
+
+// isGenAIContentAttributeKey reports whether an attribute is one of the Opt-In
+// content attributes. The key is matched case-insensitively and without padding,
+// like the other key checks, so a provider that varies the casing cannot smuggle
+// a prompt or a tool payload into a tool result.
+func isGenAIContentAttributeKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	_, content := genAIContentAttributes[normalized]
+	return content
 }
 
 // genAIAttribute reads a recognized, non-content generative AI attribute.

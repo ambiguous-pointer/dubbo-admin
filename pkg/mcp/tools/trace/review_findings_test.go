@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	observabilitycfg "github.com/apache/dubbo-admin/pkg/config/observability"
 )
 
 // The tests in this file cover the findings of the review of the trace
@@ -318,6 +320,101 @@ func TestDiagnosticAttributesSurviveTheAttributeLimit(t *testing.T) {
 	}
 	if attributes["gen_ai.usage.input_tokens"] != "42" {
 		t.Fatalf("expected the token usage to survive the limit: %#v", attributes)
+	}
+}
+
+// TestNormalizeKeyValuesDropsGenAIContentAttributes protects the Opt-In content
+// attributes: prompts, completions and tool payloads may embed PII, so
+// normalization must drop them entirely instead of retaining them ahead of the
+// attribute budget. Non-content generative AI metadata still survives the limit.
+func TestNormalizeKeyValuesDropsGenAIContentAttributes(t *testing.T) {
+	tags := []jaegerKeyValue{
+		{Key: "gen_ai.input.messages", Type: "string", Value: "secret prompt"},
+		{Key: "gen_ai.output.messages", Type: "string", Value: "secret answer"},
+		{Key: "gen_ai.tool.call.arguments", Type: "string", Value: "secret argument"},
+		{Key: " GEN_AI.Tool.Call.Result ", Type: "string", Value: "secret result"},
+	}
+	for i := 0; i < maxSpanAttributes+8; i++ {
+		tags = append(tags, jaegerKeyValue{Key: fmt.Sprintf("noise.%d", i), Type: "string", Value: "x"})
+	}
+	tags = append(tags,
+		jaegerKeyValue{Key: "gen_ai.operation.name", Type: "string", Value: "chat"},
+		jaegerKeyValue{Key: "gen_ai.usage.input_tokens", Type: "int64", Value: 42},
+	)
+	attributes, truncated := normalizeKeyValues(tags, maxSpanAttributes)
+	if !truncated {
+		t.Fatal("expected the truncation to be reported")
+	}
+	if attributes["gen_ai.operation.name"] != "chat" || attributes["gen_ai.usage.input_tokens"] != "42" {
+		t.Fatalf("expected the metadata attributes to survive the limit: %#v", attributes)
+	}
+	for key := range attributes {
+		if isGenAIContentAttributeKey(key) {
+			t.Fatalf("expected the content attribute %q to be dropped: %#v", key, attributes)
+		}
+	}
+	encoded, err := json.Marshal(attributes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"secret prompt", "secret answer", "secret argument", "secret result"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("expected the content value to be dropped, got %s", encoded)
+		}
+	}
+}
+
+// TestJaegerTraceDetailDropsGenAIContentAttributes protects the get_trace_by_id
+// tool: provider tags become the returned span attributes, so the Opt-In content
+// attributes must not appear in the encoded trace even when the span carries far
+// more attributes than the budget allows. The case-insensitive key match keeps a
+// provider from slipping a prompt or a tool payload past the filter.
+func TestJaegerTraceDetailDropsGenAIContentAttributes(t *testing.T) {
+	tags := []jaegerKeyValue{
+		{Key: "gen_ai.input.messages", Type: "string", Value: "secret prompt"},
+		{Key: "gen_ai.output.messages", Type: "string", Value: "secret answer"},
+		{Key: "gen_ai.tool.call.arguments", Type: "string", Value: "secret argument"},
+		{Key: " GEN_AI.Tool.Call.Result ", Type: "string", Value: "secret result"},
+	}
+	for i := 0; i < maxSpanAttributes+8; i++ {
+		tags = append(tags, jaegerKeyValue{Key: fmt.Sprintf("noise.%d", i), Type: "string", Value: "x"})
+	}
+	tags = append(tags, jaegerKeyValue{Key: "gen_ai.operation.name", Type: "string", Value: "chat"})
+	encodedTags, err := json.Marshal(tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"traceID":"` + testTraceID + `","spans":[{"traceID":"` + testTraceID + `","spanID":"01","operationName":"chat","references":[],"startTime":1000000,"duration":5000,"tags":` + string(encodedTags) + `,"logs":[],"processID":"p1"}],"processes":{"p1":{"serviceName":"dubbo-admin-sre-agent","tags":[{"key":"gen_ai.input.messages","type":"string","value":"secret process prompt"}]}}}]}`))
+	}))
+	defer server.Close()
+	provider, err := newJaegerProvider(observabilitycfg.TraceProviderConfig{Name: "jaeger-main", Type: observabilitycfg.TraceProviderJaeger, Endpoint: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace, err := provider.GetTraceByID(context.Background(), testTraceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trace.Spans) != 1 {
+		t.Fatalf("unexpected spans: %#v", trace.Spans)
+	}
+	if trace.Spans[0].Attributes["gen_ai.operation.name"] != "chat" {
+		t.Fatalf("expected the metadata attribute to be returned: %#v", trace.Spans[0].Attributes)
+	}
+	encoded, err := json.Marshal(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := string(encoded)
+	for _, forbidden := range []string{
+		"gen_ai.input.messages", "gen_ai.output.messages",
+		"gen_ai.tool.call.arguments", "gen_ai.tool.call.result",
+		"secret prompt", "secret answer", "secret argument", "secret result", "secret process prompt",
+	} {
+		if strings.Contains(payload, forbidden) {
+			t.Fatalf("expected %q to be absent from the trace detail, got %s", forbidden, payload)
+		}
 	}
 }
 
