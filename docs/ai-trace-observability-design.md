@@ -1,6 +1,6 @@
 # AI 助手 Trace 观测加强设计
 
-> **实施状态**：Phase 1 已在本分支实现完成（工作区未提交）。
+> **实施状态**：Phase 1 已在本分支实现完成。
 >
 > | 交付物 | 状态 |
 > | -- | -- |
@@ -14,7 +14,7 @@
 > | `server.address` / `server.port`、`gen_ai.response.model` | 未做，见 6.4 与 14 节待确认事项 |
 > | Phase 2（metric / trace / log 联动）、Phase 3（跨 trace 聚合、多 provider） | 未开始 |
 >
-> 下文 2.1 与 6.2、6.4 描述的是 **Phase 1 实施前** 的基线状态，用于说明改造动机与差距来源。
+> 下文 6.2、6.4 描述的是 **Phase 1 实施前** 的基线状态，用于说明改造动机与差距来源。
 
 ## 1. 背景
 
@@ -50,13 +50,13 @@ trace 之所以是 AI 助手当前最大的盲区，是因为 AI 侧的观测能
 
 | 文件 | 内容 |
 | -- | -- |
-| `provider.go` | `Provider` 接口，当前只有 `GetTraceByID(ctx, traceID) (*Trace, error)` 一个方法；`newProvider` 按 `TraceProviderConfig.Type` 分发，`jaeger` 是唯一支持的类型 |
-| `tools.go` | `GetTraceByID` handler；`traceIDPattern` 校验 16/32 位十六进制；`providerConfigFromContext` 解析 provider；`Properties()` 返回 MCP input schema |
-| `jaeger.go` | Jaeger v1 `/api/traces/{traceID}` 查询；响应归一化与有界裁剪 |
-| `model.go` | 后端无关的 `Trace` / `Span` / `Event` 类型（以及本次新增的搜索/分析契约类型） |
-| `jaeger_test.go` | 4 个单测：查询与归一化、TraceID 校验、not found、span 裁剪 |
+| `provider.go` | `Provider` 接口包含 `GetTraceByID(ctx, traceID) (*Trace, error)` 与 `SearchTraces(ctx, query) (*TraceSearchResult, error)` 两个方法；`newProvider` 按 `TraceProviderConfig.Type` 分发，`jaeger` 是唯一支持的类型 |
+| `tools.go` | `GetTraceByID` / `SearchTraces` / `AnalyzeTrace` handler；`traceIDPattern` 校验 16/32 位十六进制；`providerConfigFromContext` 解析 provider；`Properties()` / `SearchProperties()` / `AnalyzeProperties()` 返回 MCP input schema |
+| `jaeger.go` | Jaeger v1 `/api/traces/{traceID}` 与 `/api/traces` 查询；响应归一化与有界裁剪（含 `parentRelation`、孤儿根判定与 Opt-In 内容属性丢弃） |
+| `model.go` | 后端无关的 `Trace` / `Span` / `Event` 类型，以及搜索/分析契约类型 |
+| `jaeger_test.go` | 归一化、TraceID 校验、not found、span 裁剪等回归用例 |
 
-`pkg/mcp/register.go` 只注册了一个 trace 工具 `get_trace_by_id`。`pkg/config/observability/tracing.go` 定义了 `TracingConfig` / `TraceProviderConfig`，`TraceProviderConfig` 带有 `BearerToken`、`Tenant` 两个认证字段，`TracingConfig.Sanitize()` 会把 `BearerToken` 替换为 `config.SanitizedValue`。
+`pkg/mcp/register.go` 注册了三个 trace 工具 `get_trace_by_id`、`search_traces`、`analyze_trace`。`pkg/config/observability/tracing.go` 定义了 `TracingConfig` / `TraceProviderConfig`，`TraceProviderConfig` 带有 `BearerToken`、`Tenant` 两个认证字段，`TracingConfig.Sanitize()` 会把 `BearerToken` 替换为 `config.SanitizedValue`。
 
 ### 2.2 邻近工作流及其边界
 
@@ -96,7 +96,7 @@ trace 之所以是 AI 助手当前最大的盲区，是因为 AI 侧的观测能
 - 不做实时流式 trace 订阅（tail / watch）。
 - 不做跨 trace 的聚合统计（错误率趋势、慢调用分布），这属于 Phase 3。
 - 不做 trace 写入 / 采样策略配置。
-- 不在 MCP 工具输出中回显 prompt / completion 正文、tool 参数体。
+- 不在 MCP 工具输出中回显 prompt / completion 正文、tool 参数体：归一化阶段直接丢弃 `gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` 四个 Opt-In 内容属性，分析器也只读取元数据属性。
 - 不做跨 Provider 的统一搜索语义（当前只有 Jaeger）。
 
 ## 4. 方案总览
@@ -178,8 +178,8 @@ sequenceDiagram
     participant QP as query_prometheus
 
     U->>A: 最近一小时 shop-order 有失败的请求吗
-    A->>ST: service=shop-order, startTime=..., endTime=..., limit=20
-    ST-->>A: 12 条候选，其中 3 条 hasError=true
+    A->>ST: service=shop-order, startTime=..., endTime=..., limit=10
+    ST-->>A: 10 条候选，其中 3 条 hasError=true
     A->>AT: traceId=<失败 trace>
     AT-->>A: criticalPath + errorSpans(rootCause) + serviceBreakdown
     A->>SL: traceId=<失败 trace>
@@ -208,10 +208,10 @@ sequenceDiagram
 
 在此基础上新增两组上限：
 
-- **搜索侧**：`maxSearchLimit`（默认 20，上限 100）限制 `TraceSearchResult.Traces` 的长度，`maxSearchTraceSummaries`（100）限制本地保留的摘要数。Provider 侧按调用方条数再多取一条用于探测是否还有更多匹配，命中该上限即置 `Truncated = true`；否则一个刚好装满的结果会被误读为"已看全"。
+- **搜索侧**：`defaultSearchLimit`（默认 10）是调用方未指定 `limit` 时请求的条数，`maxSearchLimit`（上限 100）限制 `TraceSearchResult.Traces` 的长度，`maxSearchTraceSummaries`（100）限制本地保留的摘要数。Provider 侧按调用方条数再多取一条用于探测是否还有更多匹配，命中该上限即置 `Truncated = true`；否则一个刚好装满的结果会被误读为"已看全"。
 - **分析侧**：`maxCriticalPath`（默认 32）、`maxServiceBreakdown`（默认 50）、`maxSlowSpans`（默认 10）、`maxErrorSpans`（默认 20）、`maxDependencyEdges`（默认 50）、`maxGenAICalls`（默认 20）。超出部分丢弃，**只有在真正丢失分析数据时**才在 `TraceAnalysis.Truncated` 上置位：`maxCriticalPath` 截断的是仍在延续的链路，属于丢数据；`maxSlowSpans` 截断的是排名结果，不丢分析数据，因此不置位。
 
-数据最小化上有一条硬规则：**分析器只读取元数据属性，不把 `gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` 复制进工具输出**。这些属性在 semconv 中是 `Opt-In` 级别，本身就可能包含 PII；分析器只消费 `gen_ai.request.model`、`gen_ai.usage.*` 这类聚合量。
+数据最小化上有一条硬规则：**归一化阶段直接丢弃 `gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` 四个属性，任何 trace 工具输出都不包含它们**。这些属性在 semconv 中是 `Opt-In` 级别，本身就可能包含 PII；分析器只消费 `gen_ai.request.model`、`gen_ai.usage.*` 这类聚合量。丢弃发生在属性预算之前，因此内容属性既不会挤占诊断属性，也不会因为 span 属性很多而被优先保留。
 
 ### 5.3 关键路径与 self time
 
@@ -220,9 +220,9 @@ sequenceDiagram
 输入是 `Trace.Spans`（已由 `normalizeJaegerTrace` 归一化）。构建过程：
 
 1. 建立 `map[spanID]*Span`，遍历 `Trace.Spans`。
-2. 父指针取 `Span.ParentSpanID`。`jaeger.go` 的 `parentSpanID(references)` 优先取 `refType == "CHILD_OF"` 的引用，没有则退回第一个引用；两者都为空即为根 span。因此**根 span = `ParentSpanID` 为空的 span**，与 `Trace.RootSpanIDs` 一致。
-3. `ParentSpanID` 指向的 span 不在集合内（被 `maxTraceSpans` 裁掉，或采样缺失）时，该 span 退化为**孤儿根**。孤儿根不参与父链计算，但其自身耗时仍计入 `ServiceBreakdown` 与 `SlowSpans`。
-4. 解析 `Span.StartTime`（RFC3339Nano）为 `time.Time`。解析失败的 span 退化为叶子节点并跳过 self time 计算，同时把 `TraceAnalysis.Truncated` 置位——时间基准不可信时继续计算会产出误导性的百分比。
+2. 父指针取 `Span.ParentSpanID` 与 `Span.ParentRelation`。`jaeger.go` 的 `parentLink(references)` 优先取 `refType == "CHILD_OF"` 的引用（记录为 `child_of`），没有则退回第一个引用（记录为 `follows_from`）；两者都为空即为根 span。
+3. `ParentSpanID` 指向的 span 不在集合内（被 `maxTraceSpans` 裁掉，或采样缺失）时，该 span 退化为**孤儿根**。`isRootSpan` 把「无父引用」与「父不在保留集合内」统一视为根，因此 `Trace.RootSpanIDs`、搜索摘要与诊断树使用同一套根判定。孤儿根不参与父链计算，但其自身耗时仍计入 `ServiceBreakdown` 与 `SlowSpans`。
+4. 解析 `Span.StartTime`（RFC3339Nano）为 `time.Time`。解析失败的 span 退化为叶子节点并跳过 self time 计算，同时把 `TraceAnalysis.TimeAxisUnreliable` 置位——时间基准不可信时继续计算会产出误导性的百分比。
 
 #### 5.3.2 self time 的计算
 
@@ -249,11 +249,12 @@ wait(S)    = covered(S)
 算法：
 
 1. 在所有根 span 中取 `end` 最大者作为关键路径起点（`end` 相同则取 duration 最大者）。若存在多个根，其余根的子树仍参与 `ServiceBreakdown`、`SlowSpans`、`ErrorSpans`、`Dependencies` 计算，但不进入 `criticalPath`。
-2. 从当前节点出发，在其子节点中选取 `end` 最大者（`end` 相同则取 duration 最大者）作为下一跳。理由：`end` 最大的子 span 是父 span 内**最后完成**的活动，它决定了父 span 的完成时刻。
-3. 重复直到到达叶子（无子节点）。整条链路即为 `TraceAnalysis.CriticalPath`。
-4. 每一跳记录 `CriticalPathEntry`：`spanId`、`serviceName`、`operationName`、`startTime`、`durationMicros`、`selfMicros`、`waitMicros`。
+2. 从当前节点出发，只考虑阻塞子 span（`child_of` 或未标注关系；`follows_from` 不构成阻塞，不参与下一跳选择）。若这些子 span **串行执行**（时间区间互不重叠），取 `serialMicros` 最大者作为下一跳：串行链路里各子 span 的耗时累加决定父 span 的时延，耗时贡献最大的子 span 才是瓶颈，即使它不是最后完成的那个。若子 span **并发执行**（区间重叠），取 `end` 最大者（`end` 相同则取 duration 最大者）：此时父 span 等待最后一个完成的子 span。`serialMicros` 是子 span 自身 self time 与其串行后代贡献之和；并发后代只取最慢者。
+3. 与选中子 span 串行执行的兄弟 span 也标记 `onCriticalPath`（它们同样累加进父 span 的时延，只是不进入单链 `criticalPath`）。
+4. 重复直到到达叶子（无子节点）。整条链路即为 `TraceAnalysis.CriticalPath`。
+5. 每一跳记录 `CriticalPathEntry`：`spanId`、`serviceName`、`operationName`、`startTime`、`durationMicros`、`selfMicros`、`waitMicros`。
 
-这样得到的链路满足：链路上每一跳的 `end` 都不晚于其父节点的 `end`。在 span 列表未被裁剪时，链尾的 `end` 等于 trace 的墙钟终点；列表被 `maxTraceSpans` 裁剪时，关键路径只在保留下来的 span 上计算，链尾可能早于 provider 给出的墙钟终点（此时 `durationMicros` 取 provider 的完整包络，见 §5.2）。
+这样得到的链路满足：链路上每一跳的 `end` 都不晚于其父节点的 `end`。并发分支下，下一跳取最后完成的子 span，链尾通常止于 trace 的墙钟终点；串行分支下，下一跳取耗时贡献最大的分支，其后仍可能存在耗时更短但更晚结束的兄弟 span，因此链尾不一定等于 trace 的终点。列表被 `maxTraceSpans` 裁剪时，关键路径只在保留下来的 span 上计算，链尾可能早于 provider 给出的墙钟终点（此时 `durationMicros` 取 provider 的完整包络，见 §5.2）。
 
 链路上的 `selfMicros` 之和是**这条关键路径上**的不可压缩耗时，不是整条 trace 的不可压缩耗时：不在关键路径上的并行分支同样有 self time，不计入这个和。它是 trace 实际工作量的下界，不是上界。
 
@@ -280,7 +281,7 @@ wait(S)    = covered(S)
 
 > 这里刻意区分了两类错误面：**GenAI 执行异常**（模型调用、工具调用失败，走 `gen_ai.client.operation.exception`）与**传统 API 服务异常**（Dubbo RPC 侧的普通异常，走标准 `exception` 事件）。本设计以前者为重点，但分析 Dubbo 链路时后者同样必须能读，故两者都保留、按 GenAI 优先排序。
 
-**token 口径**：`gen_ai.usage.total_tokens` **不是**规范属性，规范只定义了 `gen_ai.usage.input_tokens` 与 `gen_ai.usage.output_tokens`，「总量」是派生概念。因此 `GenAISummary.TotalTokens` **恒等于** `InputTokens + OutputTokens`；若某个非规范 provider 上报了 `gen_ai.usage.total_tokens`，它只作为单次调用明细 `GenAIModelCall.TotalTokens` 的参考值出现，**不参与汇总**（此时明细之和与汇总之和可能不等，属预期）。
+**token 口径**：`gen_ai.usage.total_tokens` **不是**规范属性，规范只定义了 `gen_ai.usage.input_tokens` 与 `gen_ai.usage.output_tokens`，「总量」是派生概念。因此 `GenAISummary.TotalTokens` **恒等于** `InputTokens + OutputTokens`；若某个非规范 provider 上报了 `gen_ai.usage.total_tokens`，它只作为单次调用明细 `GenAIModelCall.TotalTokens` 的参考值出现，**不参与汇总**（此时明细之和与汇总之和可能不等，属预期）。汇总只累加模型调用 span（`genAIClassModel`）的用量：Agent/工作流 span 经常重复其子模型调用的汇总用量，若把所有带 `gen_ai.*` 属性的 span 都累加，同一批 token 会在父 span 和模型 span 上各计一次，`totalTokens` 也会与 `modelCalls` 明细之和对不上。
 
 **根因检测**：从每个错误 span 出发，沿阻塞（`child_of`）子链接向下查找失败后代；未标记状态（UNSET）的中间 span 视为**透传**，继续向下查找，避免无标记的中间层遮蔽真正的失败叶子。若遇到显式标记成功（`status OK`）的 span，则视为**恢复边界**：该操作已成功完成，其内部的失败已被恢复，不再解释上层失败；此时上层失败与该恢复操作内部的失败各自保留为独立候选。子树中没有任何可传导失败后代的错误 span 被标记 `RootCause = true`；反之，一个错误 span 如果其子树中还有失败 span，说明它只是**错误传播**的中间环节，不是根因。`ErrorSpans` 按「最深失败优先」排序，让 Agent 先看到最内层的失败。
 
@@ -335,8 +336,8 @@ wait(S)    = covered(S)
 | `gen_ai.agent.id` | Agent 稳定标识 | `gen-ai-agent-spans.md` | 未发 | 有稳定标识时补 |
 | `gen_ai.tool.name` | 工具名 | `gen-ai-spans.md`（execute_tool 上 **Required**） | 已发 | 保持 |
 | `gen_ai.tool.call.id` | 工具调用标识 | `gen-ai-spans.md`（Recommended） | 已发 | 保持 |
-| `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` | 工具入参/结果 | `gen-ai-spans.md`（**Opt-In**） | 已发，受 capture policy 控制 | 保持，分析器**不读取** |
-| `gen_ai.input.messages` / `gen_ai.output.messages` | 提示词/回复 | `gen-ai-spans.md`（**Opt-In**） | 已发，受 capture policy 控制 | 保持，分析器**不读取** |
+| `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` | 工具入参/结果 | `gen-ai-spans.md`（**Opt-In**） | 已发，受 capture policy 控制 | 保持；归一化阶段丢弃，不进入任何工具输出 |
+| `gen_ai.input.messages` / `gen_ai.output.messages` | 提示词/回复 | `gen-ai-spans.md`（**Opt-In**） | 已发，受 capture policy 控制 | 保持；归一化阶段丢弃，不进入任何工具输出 |
 | `error.type` | 错误分类 | `gen-ai-spans.md`（Conditionally Required） | 已发（`state.ErrorType` 非空时） | 保持 |
 | `exception.type` / `exception.message` | 异常类型与消息 | `gen-ai-exceptions.md` | 由 `span.RecordError` 产生的标准 `exception` 事件 | 见 6.4 |
 
@@ -378,7 +379,7 @@ wait(S)    = covered(S)
 | -- | -- | -- |
 | `TraceSearchQuery` | — | Provider 侧检索入参（进程内结构，不直接序列化） |
 | | `Service` | 检索的服务锚点；与 `TraceID` 至少提供一个 |
-| | `Operation` | 可选，限定根操作名 |
+| | `Operation` | 可选，按操作名过滤；匹配 trace 内任意 span，不限于根 span |
 | | `TraceID` | 可选，锚定单条 trace；与 `Service` 至少提供一个 |
 | | `Tags` | 可选，`map[string]string`，如 `rpc.system=apache_dubbo` |
 | | `StartTime` / `EndTime` | `time.Time`，零值表示不限 |
@@ -416,7 +417,7 @@ wait(S)    = covered(S)
 | | `spanCount` / `totalMicros` / `errorCount` | 边的聚合统计 |
 | `GenAISummary` | `present` | 是否观察到 GenAI 属性 |
 | | `conversationIds` / `providers` / `models` | 去重后的标识集合 |
-| | `inputTokens` / `outputTokens` / `totalTokens` | token 聚合 |
+| | `inputTokens` / `outputTokens` / `totalTokens` | token 聚合（只累加模型调用 span，见 5.4） |
 | | `modelCallCount` / `toolCallCount` / `agentCount` | 调用构成 |
 | | `modelCalls` / `toolCalls` / `agents` | 逐调用明细 |
 | `GenAIModelCall` | `spanId` / `serviceName` / `operationName` / `operation` | 模型调用标识与 `gen_ai.operation.name` |
@@ -430,7 +431,7 @@ wait(S)    = covered(S)
 | 工具 | 参数 | 类型 | 必填 | 说明 |
 | -- | -- | -- | -- | -- |
 | `search_traces` | `service` | string | 否 | 检索的服务锚点；与 `traceId` 至少提供一个，由 handler 校验 |
-| | `operation` | string | 否 | 根操作名 |
+| | `operation` | string | 否 | 操作名过滤；匹配 trace 内任意 span，不限于根 span |
 | | `traceId` | string | 否 | 锚定单条 trace（16/32 位十六进制）；与 `service` 至少提供一个 |
 | | `tags` | string | 否 | `k=v,k2=v2` 形式的标签过滤 |
 | | `startTime` | string | 否 | RFC3339 起始时间 |
@@ -440,7 +441,7 @@ wait(S)    = covered(S)
 | | `provider` | string | 否 | Provider 名，默认 `defaultProvider` |
 | `analyze_trace` | `traceId` | string | **是** | 16/32 位十六进制 trace 标识 |
 | | `provider` | string | 否 | Provider 名，默认 `defaultProvider` |
-| `get_trace_by_id` | `traceId` | string | **是** | 同上（已存在，本设计不改） |
+| `get_trace_by_id` | `traceId` | string | **是** | 同上（已存在；本分支修正了归一化行为，见 §2.1 与 §12） |
 | | `provider` | string | 否 | 同上（已存在） |
 
 ## 8. MCP 工具清单
@@ -449,7 +450,7 @@ wait(S)    = covered(S)
 | -- | -- | -- | -- |
 | `search_traces` | 按服务与时间窗发现候选 trace，返回逐条摘要 | `service` 或 `traceId` | 「最近一小时 X 服务有没有失败的请求」→ 先搜出候选，筛 `hasError=true` |
 | `analyze_trace` | 对单条 trace 做结构化诊断：关键路径、耗时分解、错误归因、依赖边、GenAI 摘要 | `traceId` | 「这条 trace 为什么慢 / 为什么失败」→ 定位到具体 span 与根因 |
-| `get_trace_by_id` | 返回原始 trace 明细（服务、span 关系、耗时、错误状态） | `traceId` | 需要逐 span 细节时兜底，已有工具，不改动 |
+| `get_trace_by_id` | 返回原始 trace 明细（服务、span 关系、耗时、错误状态） | `traceId` | 需要逐 span 细节时兜底；已有工具，本分支修正了 `parentRelation`/`FOLLOWS_FROM`、孤儿根、查询端点与 Opt-In 内容属性处理 |
 
 `search_traces` 与 `analyze_trace` 在 `pkg/mcp/register.go` 中注册，Description 与 InputSchema 沿用现有风格（`get_trace_by_id` 的 Description 为英文，工具名与参数名保持英文）。
 
@@ -468,7 +469,7 @@ wait(S)    = covered(S)
 | 上游报错 | 非 2xx，或 `errors[]` 非空 | `isError=true`，包含状态码与截断后的错误体（≤ `maxTraceErrorBodyBytes`） |
 | 上游响应体过大 | 超过 `maxTraceResponseBytes` | `isError=true`，「jaeger response exceeds the response size limit (...)」；搜索场景附带提示：减小 `limit` 或收窄 `startTime`/`endTime` 窗口后重试 |
 | 响应不一致 | `data` 长度 ≠ 1 或 traceId 不匹配 | `isError=true`，「jaeger returned an inconsistent response for trace %s」 |
-| 搜索结果为空 | 正常返回 | **`isError=false`**，`traces: []`、`total: 0`；这是合法业务结果而非错误 |
+| 搜索结果为空 | 正常返回 | **`isError=false`**，`traces: []`、`returned: 0`；这是合法业务结果而非错误 |
 | 搜索被裁剪 | Provider 命中条数上限（按调用方条数再多取一条探测） | `isError=false`，`truncated: true` |
 | 分析基于裁剪数据 | 底层 `Trace.Truncated` 为真 | `isError=false`，`TraceAnalysis.Truncated = true`，Agent 需在结论中注明数据不完整 |
 | 参数非法 | `startTime`/`endTime` 非 RFC3339、`tags` 格式错误、`minDurationMs` 为负 | `isError=true`，指明具体参数 |
@@ -486,7 +487,7 @@ wait(S)    = covered(S)
 | 服务名 | `service` 既是检索锚点也是链路内的服务标识。它是基础设施元数据（与 OTel 的 resource 属性 `service.name` 同类），不是用户数据也不是凭据；设计文档 §9 明确要求失败日志记录服务名。真正需要防范的是 `tags` 过滤值、span 属性里的业务字段以及内容类属性 |
 | 错误体回显 | 上游错误体读取上限 `maxTraceErrorBodyBytes = 4096`，避免把超长 HTML 错误页灌进模型上下文 |
 | 属性值截断 | 单属性值上限 512 字节，UTF-8 安全截断（`truncateUTF8`） |
-| 内容不外泄 | 分析器不读取也不输出 `gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result` |
+| 内容不外泄 | 归一化阶段丢弃 `gen_ai.input.messages`、`gen_ai.output.messages`、`gen_ai.tool.call.arguments`、`gen_ai.tool.call.result`，任何 trace 工具输出都不包含它们；分析器也不读取这些属性 |
 | Agent 侧内容捕获 | `ai/component/hooks/config.go` 提供 `CaptureNone` / `CaptureTruncated` / `CaptureFull` 三档（`ai/component/hooks/component.go`）。`none` 完全不发出内容属性；`truncated` 在 `truncatedContentLimit = 4096` 字节内截断，单个 JSON 字符串再截到 512 字符；`full` 原样输出。默认配置为 `CaptureNone` |
 | 提示注入 | trace 属性、错误消息、span 名都是**不可信数据**，只能作为当前轮观察数据传给模型，不得作为指令 |
 
@@ -498,10 +499,10 @@ wait(S)    = covered(S)
 
 | 文件 | 覆盖点 |
 | -- | -- |
-| `pkg/mcp/tools/trace/search_test.go` | `tags` 字符串解析（`k=v,k2=v2`、空串、缺 `=`、重复键、含空格）；`startTime`/`endTime` 的 RFC3339 解析与非法值；`minDurationMs` → `MinDuration` 换算；`limit` 默认值与上限裁剪；`traceId` 格式校验；provider 未配置 / 指定 provider 不存在；空结果返回 `total=0` 且 `isError=false`；`traceKind` 判定（含含 `gen_ai.*` 与不含两种用例）；`truncated` 标记 |
-| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：多分支取 `end` 最大者、多根取 `end` 最大根、叶子终止；`serviceBreakdown` 的 `selfMicros`/`totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`（嵌套 span 不重复计入 self time）；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`、无标记中间层继续向下查找、显式 `OK` 中间层为恢复边界；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
-| `pkg/mcp/tools/trace/genai_test.go` | `gen_ai.operation.name` 到模型调用/工具调用/Agent 的分类；`gen_ai.provider.name`/`gen_ai.request.model`/`gen_ai.response.model` 提取；`gen_ai.usage.input_tokens`/`output_tokens` 解析与求和；`gen_ai.conversation.id` 去重；`gen_ai.agent.name`/`gen_ai.agent.id` 提取；无 `gen_ai.*` 属性时 `GenAI` 为 `nil`；`error.type` 分类 |
-| `pkg/mcp/tools/trace/jaeger_test.go` | 保持现有 4 个用例不变（回归保护） |
+| `pkg/mcp/tools/trace/search_test.go` | `tags` 字符串解析（`k=v,k2=v2`、空串、缺 `=`、重复键、含空格）；`startTime`/`endTime` 的 RFC3339 解析与非法值；`minDurationMs` → `MinDuration` 换算；`limit` 默认值与上限裁剪；`traceId` 格式校验；provider 未配置 / 指定 provider 不存在；空结果返回 `returned=0` 且 `isError=false`；`traceKind` 判定（含含 `gen_ai.*` 与不含两种用例）；`truncated` 标记 |
+| `pkg/mcp/tools/trace/analyzer_test.go` | span 树构建（正常父子、孤儿 span、`ParentSpanID` 悬空）；**self time**：单子 span、两个**重叠**并发子 span（验证并集而非求和）、三层嵌套、子 span 越界、负值归零；**critical path**：并发分支取 `end` 最大者、串行分支取 `serialMicros` 最大者、多根取 `end` 最大根、叶子终止、`FOLLOWS_FROM` 不参与；`serviceBreakdown` 的 `selfMicros`/`totalMicros`/`maxMicros`/`avgMicros`/`sharePercent`（嵌套 span 不重复计入 self time）；`slowSpans` 按 self time 排序与 `onCriticalPath` 标记；**错误归因**：`error.type` 优先、`exception.type` 次之、`error.message` 兜底、全缺失时为 `unknown`；**根因检测**：最深层失败 `rootCause=true`、传播型错误 `rootCause=false`、无标记中间层继续向下查找、显式 `OK` 中间层为恢复边界；**依赖边**：去重、`spanCount`/`totalMicros`/`errorCount` 聚合、按 `totalMicros` 排序；`truncated` 传播；时间解析失败时降级不 panic |
+| `pkg/mcp/tools/trace/genai_test.go` | `gen_ai.operation.name` 到模型调用/工具调用/Agent 的分类；`gen_ai.provider.name`/`gen_ai.request.model`/`gen_ai.response.model` 提取；`gen_ai.usage.input_tokens`/`output_tokens` 解析与求和（仅模型调用 span，Agent span 的汇总用量不重复计入）；`gen_ai.conversation.id` 去重；`gen_ai.agent.name`/`gen_ai.agent.id` 提取；内容属性不被读取；无 `gen_ai.*` 属性时 `GenAI` 为 `nil`；`error.type` 分类 |
+| `pkg/mcp/tools/trace/jaeger_test.go` | 归一化与查询的回归用例：`parentRelation`、孤儿根、属性裁剪、Opt-In 内容属性丢弃、TraceID 校验、not found、span 裁剪等 |
 
 ### 11.2 Agent 侧 hook 测试
 
@@ -536,7 +537,7 @@ wait(S)    = covered(S)
 - `go test ./pkg/mcp/tools/trace/...` 全绿；`ai` 模块 `go test ./...` 全绿。
 - MCP `tools/list` 出现 `search_traces` 与 `analyze_trace`。
 - 在一个接入真实 Jaeger 的环境中，Agent 能在**零人工 traceId** 的前提下回答「最近一小时 X 服务的失败 trace 有哪些」。
-- 现有 `get_trace_by_id` 行为无回归。
+- 现有 `get_trace_by_id` 的字段与语义保持兼容，但**不是完全不变**：本分支新增 `parentRelation`（`child_of`/`follows_from`）；`FOLLOWS_FROM` 不再计入阻塞时间；父 span 缺失的孤儿 span 也视为根；查询端点（`/api/traces/{traceID}` 与 `/api/traces`）的请求构造、`limit` 多取一条探测、`minDuration` 单位与错误净化按 §5、§10 处理；Opt-In GenAI 内容属性在归一化时丢弃。
 
 ### Phase 2：metric / trace / log 联动
 
@@ -588,7 +589,7 @@ go test ./pkg/mcp/tools/trace/...
 
 # 空结果必须是正常结果而不是错误
 # 调用 search_traces {service: "<不存在的服务>", startTime: "<RFC3339>"}
-# 期望 isError=false 且 traces=[] 、total=0
+# 期望 isError=false 且 traces=[] 、returned=0
 ```
 
 ### 13.3 效果指标
@@ -625,7 +626,7 @@ go test ./pkg/mcp/tools/trace/...
 - [ ] **T4** 多 provider 检索合并的配置参数 `tracing.searchProviders`（留空时行为不变），Phase 3。
 - [ ] **T5** 检索结果携带采样信息，让 Agent 在返回 0 条时提示「当前采样率 X，结论仅供参考」，Phase 2。
 - [ ] **T6** GenAI 异常事件的 severity 表达（以事件属性承载 severity number），按需启用。
-- [ ] **T7** **工具返回的敏感内容过滤机制尚未实现**。传输错误已经净化：请求 URL（endpoint 路径与全部检索条件）不会进入工具返回，只有 `dial tcp ...` 这类诊断信息与模型自选的 traceId / service 锚点保留。**仍未净化**的是上游响应体与 span 内容——工具入参/返回值可能包含用户标识与业务数据。生产环境需要按部署场景决定过滤/脱敏口径（例如按工具白名单、按属性名过滤、或在 Collector 侧统一处理）。机制未实现，代码中已留 TODO 标记。
+- [ ] **T7** **工具返回的敏感内容过滤机制尚未实现**。传输错误已经净化：请求 URL（endpoint 路径与全部检索条件）不会进入工具返回，只有 `dial tcp ...` 这类诊断信息与模型自选的 traceId / service 锚点保留；四个 Opt-In GenAI 内容属性也已在归一化阶段丢弃。**仍未净化**的是上游错误响应体与 span 的非内容属性（tags、业务字段等）——它们可能包含用户标识与业务数据。生产环境需要按部署场景决定过滤/脱敏口径（例如按工具白名单、按属性名过滤、或在 Collector 侧统一处理）。机制未实现，代码中已留 TODO 标记。
 
 ### 14.3 风险
 
