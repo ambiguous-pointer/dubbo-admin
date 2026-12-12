@@ -204,6 +204,19 @@ func (c *catalog) readSkillFile(name, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s of skill %q: %w", relPath, name, err)
 	}
+	// The startup check cannot cover a reference file that was added or
+	// modified after the scan. Re-check the bytes that are about to enter the
+	// model context. A skill named in validation_allowlist is exempt, because
+	// its findings are an explicit operator decision.
+	if kinds := ValidateSkillContent(string(data), c.policy); len(kinds) > 0 {
+		findings := strings.Join(kinds, ", ")
+		if c.allowlist.contains(name) {
+			slog.Default().Warn("Serving a reference file with sensitive-content findings because its skill is in validation_allowlist",
+				"skill", name, "path", clean, "findings", findings)
+		} else {
+			return nil, fmt.Errorf("reference file %s of skill %q carries sensitive content (%s); it may have changed after startup", clean, name, findings)
+		}
+	}
 	return data, nil
 }
 
