@@ -113,6 +113,14 @@ func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func compilerAgentFixture(t *testing.T, provider *providerFixture) (*ReActAgent, *memorystore.MemoryStore, *AgentSpec, *genkit.Genkit, *atomic.Int32) {
+	return compilerAgentFixtureWith(t, provider, models.ResolvedCompat{}, nil)
+}
+
+// compilerAgentFixtureWith is compilerAgentFixture with an explicit endpoint
+// compatibility profile and a hook for adjusting the spec before the agent is
+// constructed. The compatibility profile reaches the agent through the same
+// constructor production uses.
+func compilerAgentFixtureWith(t *testing.T, provider *providerFixture, compat models.ResolvedCompat, configure func(*AgentSpec)) (*ReActAgent, *memorystore.MemoryStore, *AgentSpec, *genkit.Genkit, *atomic.Int32) {
 	t.Helper()
 	server := httptest.NewServer(provider)
 	t.Cleanup(server.Close)
@@ -135,9 +143,12 @@ func compilerAgentFixture(t *testing.T, provider *providerFixture) (*ReActAgent,
 	}
 	spec := &AgentSpec{AgentType: "react", Model: "fixture/fixture", PromptBasePath: dir, PromptFile: "policy.txt", TemplateVariables: map[string]string{"Language": "Chinese"}, MaxIterations: 2, ChannelBufferSize: 16, MaxTokens: 512, Timeout: 5}
 	spec.ApplyDefaults()
+	if configure != nil {
+		configure(spec)
+	}
 	s := memorystore.NewMemoryStore(10)
 	createAgentSession(t, s, "compiled")
-	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, models.ResolvedCompat{})
+	ra, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{tool}, compat)
 	if err != nil {
 		t.Fatal(err)
 	}
