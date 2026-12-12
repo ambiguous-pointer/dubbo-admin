@@ -69,6 +69,11 @@ type ReActAgent struct {
 	// construction so every model call in the loop spells the same fields the
 	// same way.
 	compat models.ResolvedCompat
+	// reasoningEffort is the configured abstraction level ("", or one of
+	// models.ReasoningEffortLevels). It is fixed for the agent's lifetime but
+	// must be repeated on every call because the compat block decides how to
+	// spell it.
+	reasoningEffort string
 
 	maxIterations      int
 	contextWindowTurns int
@@ -161,6 +166,7 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		hookManager:        hookManager,
 		model:              spec.Model,
 		compat:             compat,
+		reasoningEffort:    spec.ReasoningEffort,
 		maxIterations:      spec.MaxIterations,
 		contextWindowTurns: contextWindowTurns,
 		callTimeout:        time.Duration(spec.Timeout) * time.Second,

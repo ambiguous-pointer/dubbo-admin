@@ -84,30 +84,50 @@ func assembleSystemPrompt(sharedPolicy, phasePolicy string) string {
 	return strings.TrimSpace(sharedPolicy) + "\n\n" + strings.TrimSpace(phasePolicy)
 }
 
-// buildPrompt assembles a genkit prompt from the shared model settings, binding
-// the given tool set when one is provided.
+// newChatRequestParams shapes one chat-completion request from the caller's
+// sampling values and the endpoint's resolved compat.
 //
-// The resolved compat decides how the request is spelled on the wire: which
-// length field carries max_tokens, and whether a thinking switch is sent at
-// all. Sampling parameters are dropped when reasoning is on only for the
-// formats that reject a temperature alongside a reasoning effort; the other
-// formats accept both, and dropping them there would discard a setting the
-// operator chose.
-func buildPrompt(registry *genkit.Genkit, tag, systemPrompt string, spec *AgentSpec, model string, tools []ai.ToolRef, compat models.ResolvedCompat) ai.Prompt {
+// Both request paths — the legacy genkit prompt built by buildPrompt and the
+// compiled request rendered by compiledPrompt — build their config here, so
+// the wire spelling of a setting cannot diverge between them. The resolved
+// compat decides which length field carries the output limit, how reasoning is
+// requested, and which extra keys (thinking switch, thinking cap, chat-template
+// arguments) accompany it.
+//
+// temperature and topP are the caller's per-call values; a zero topP means
+// "unset". outputTokens is the caller's own output limit, and reasoningEffort
+// the abstract effort level, or "" when the call requests no reasoning.
+// Sampling parameters are dropped when reasoning is on only for the formats
+// that reject a temperature alongside a reasoning effort; the other formats
+// accept both, and dropping them there would discard a setting the operator
+// chose.
+func newChatRequestParams(compat models.ResolvedCompat, temperature, topP float64, outputTokens int, reasoningEffort string) *openai.ChatCompletionNewParams {
 	cfg := &openai.ChatCompletionNewParams{
-		Temperature: openai.Float(spec.Temperature),
+		Temperature: openai.Float(temperature),
 	}
-	if spec.TopP > 0 {
-		cfg.TopP = openai.Float(spec.TopP)
+	if topP > 0 {
+		cfg.TopP = openai.Float(topP)
 	}
 
-	reasoning := spec.ReasoningEffort != ""
-	if reasoning && compat.DropsSamplingParamsWithReasoning() {
+	if reasoningEffort != "" && compat.DropsSamplingParamsWithReasoning() {
+		// Clearing the Opt removes the key from the wire entirely, rather than
+		// sending a zero value the endpoint would reject.
 		cfg.Temperature = param.Opt[float64]{}
 		cfg.TopP = param.Opt[float64]{}
 	}
 
-	compat.ApplyRequest(cfg, spec.MaxTokens, spec.ReasoningEffort)
+	compat.ApplyRequest(cfg, outputTokens, reasoningEffort)
+	return cfg
+}
+
+// buildPrompt assembles a genkit prompt from the shared model settings, binding
+// the given tool set when one is provided.
+//
+// The request config comes from newChatRequestParams, the same helper the
+// compiled production path uses, so a compatibility setting reaches the wire
+// identically whichever path renders the prompt.
+func buildPrompt(registry *genkit.Genkit, tag, systemPrompt string, spec *AgentSpec, model string, tools []ai.ToolRef, compat models.ResolvedCompat) ai.Prompt {
+	cfg := newChatRequestParams(compat, spec.Temperature, spec.TopP, spec.MaxTokens, spec.ReasoningEffort)
 
 	opts := []ai.PromptOption{
 		ai.WithSystem("%s", systemPrompt),
