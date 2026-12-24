@@ -74,6 +74,12 @@ func (ra *ReActAgent) buildPrompts(g *genkit.Genkit, spec *AgentSpec, model stri
 	}
 
 	actSystemPrompt := assembleSystemPrompt(string(sharedPolicy), actPolicy)
+	// The skill rules tell the agent how the skill mechanism works. They
+	// belong to the act phase only: the answer phase has no tools, so a
+	// mention of the retrieval tools there would be misleading.
+	if ra.skillRules != "" {
+		actSystemPrompt = assembleSystemPrompt(actSystemPrompt, ra.skillRules)
+	}
 	answerSystemPrompt := assembleSystemPrompt(string(sharedPolicy), finalAnswerPolicy)
 	compat := ra.compatFor(model)
 	act = buildPrompt(g, "react_act", actSystemPrompt, spec, model, toolRefs, compat)
