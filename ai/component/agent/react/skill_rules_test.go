@@ -65,6 +65,7 @@ func TestMissingSkillTools(t *testing.T) {
 func TestAgentComponentOmitsSkillRulesWhenInternalToolsAreDisabled(t *testing.T) {
 	rt := runtime.NewRuntime()
 	rt.SetGenkitRegistry(genkit.Init(context.Background()))
+	registerModelsComponent(t, rt)
 
 	memoryComponent, err := memory.NewMemoryComponentFromSpec(*memory.DefaultMemorySpec())
 	if err != nil {
