@@ -3,6 +3,7 @@ package engine
 import (
 	"dubbo-admin-ai/runtime"
 	"fmt"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -174,6 +175,22 @@ func (o ApplicationPerformanceProfilingOutput) String() string {
 }
 
 func applicationPerformanceProfiling(ctx *ai.ToolContext, input ApplicationPerformanceProfilingInput) (ToolOutput, error) {
+	// Review/testing branch: simulate a real profiling duration so a tool call
+	// can legitimately outlive the 30s persistence budget. Bounded to 120s so
+	// a test cannot pin a goroutine forever.
+	if input.DurationSeconds > 0 {
+		wait := time.Duration(input.DurationSeconds) * time.Second
+		if wait > 120*time.Second {
+			wait = 120 * time.Second
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ToolOutput{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
 
 	output := ApplicationPerformanceProfilingOutput{
 		Status:       "completed",

@@ -26,8 +26,6 @@ import (
 	"strings"
 	"sync"
 
-	"dubbo-admin-ai/security"
-
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -84,7 +82,6 @@ func safeSpanString(value string) string {
 	if value == "" {
 		return ""
 	}
-	value = security.DefaultSanitizer().SanitizeText(value).Value
 	if runes := []rune(value); len(runes) > maxSpanStringLen {
 		return string(runes[:maxSpanStringLen]) + "..."
 	}
@@ -143,7 +140,11 @@ func newTracingHook(tracer trace.Tracer, captureContent string) Hook {
 			span.SetAttributes(contentAttributes(state, captureContent, true)...)
 		}
 		if state.Error != "" {
-			span.SetStatus(codes.Error, redactedErrorText)
+			statusText := redactedErrorText
+			if captureContent != CaptureNone {
+				statusText = safeSpanString(state.Error)
+			}
+			span.SetStatus(codes.Error, statusText)
 			recordException(span, state, exceptions, captureContent)
 		}
 		switch state.Event {
@@ -244,9 +245,11 @@ func recordException(span trace.Span, state State, exceptions *exceptionRecorder
 		if !exceptions.claim(span, false) {
 			return
 		}
-		// The redacted text keeps the spans that are not a generative AI
-		// operation metadata-only.
-		span.RecordError(errors.New(redactedErrorText))
+		text := redactedErrorText
+		if captureContent != CaptureNone && state.Error != "" {
+			text = safeSpanString(state.Error)
+		}
+		span.RecordError(errors.New(text))
 		return
 	}
 	if !exceptions.claim(span, true) {

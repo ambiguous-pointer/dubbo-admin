@@ -31,6 +31,7 @@ spec:
   # override use a built-in 30s default. A failed/timed-out tool no longer aborts
   # the interaction; its error is recorded as the tool's output so the model can
   # still answer from whatever else returned.
-  # tool_timeouts:
+  tool_timeouts:
+    application_performance_profiling: 60
   #   get_service_detail: 15
   #   mcp_log: 60
