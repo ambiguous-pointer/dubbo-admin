@@ -31,6 +31,7 @@ import (
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
+	"dubbo-admin-ai/store"
 
 	"github.com/firebase/genkit/go/ai"
 )
@@ -161,6 +162,8 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 	} else {
 		messages = history.WindowMemory(s.Session)
 	}
+	// The model call receives an ephemeral sanitized view of the messages.
+	// The canonical messages are never changed by it.
 	modelMessages, err := modelInputView(messages)
 	if err != nil {
 		return false, err
@@ -170,6 +173,22 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		compiled, compileErr := ra.compile(ctx, state, s, forceAnswer)
 		if compileErr != nil {
 			return false, compileErr
+		}
+		if ra.memoryStore != nil {
+			validationErr := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+			if errors.Is(validationErr, store.ErrMemoryDependency) {
+				resetInvalidMemory(state)
+				compiled, compileErr = ra.compile(ctx, state, s, forceAnswer)
+				if compileErr == nil {
+					validationErr = ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, compiled.Dependencies)
+				}
+			}
+			if compileErr != nil {
+				return false, compileErr
+			}
+			if validationErr != nil {
+				return false, validationErr
+			}
 		}
 		adapter := compiledPrompt{registry: ra.registry, request: compiled}
 		view, renderErr := adapter.Render(ctx, nil)
@@ -184,15 +203,29 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		if _, err := ra.messageStore.IsTurnEmpty(ctx, state.access, s.Session, state.turnID); err != nil {
 			return false, err
 		}
+		if ra.memoryStore != nil {
+			state.usedMemory = store.MergeMemoryDependencies(state.usedMemory, compiled.Dependencies)
+			if len(state.usedMemory) > 0 {
+				if err := ra.memoryStore.RecordTurnMemoryDependencies(ctx, state.access, s.Session, state.turnID, state.usedMemory); err != nil {
+					return false, err
+				}
+			}
+		}
 	} else {
 		executeOptions = []ai.PromptExecuteOption{ai.WithMessages(modelMessages...)}
 	}
+	// The agent span reports the input the model actually saw, so the trace
+	// root carries the same sanitized view as the model-call span instead of
+	// the canonical conversation. Keep this after the compiler branch: it
+	// replaces modelMessages with the rendered view, and recording the
+	// canonical messages here would leak the values the view redacts.
+	s.Conversation = modelMessages
 	// Model and tool deadlines are independent; cancellation still propagates.
 	resp, err := func() (*ai.ModelResponse, error) {
 		lctx, cancel := withTimeout(ctx, ra.callTimeout)
 		defer cancel()
 		return executeModelCall(lctx, s, prompt, modelMessages, func(resp *ai.ModelResponse, err error) {
-			if err == nil && forceAnswer && resp.Text() == "" {
+			if err == nil && forceAnswer && answerText(resp) == "" {
 				s.FallbackUsed = true
 				s.FallbackReason = hooks.FallbackReasonEmptyResponse
 			}
@@ -223,7 +256,7 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 			return false, nil
 		}
 	}
-	answer := resp.Text()
+	answer := answerText(resp)
 	if answer == "" {
 		if !forceAnswer {
 			runtime.GetLogger().Warn("react: empty model response, retrying", "iteration", s.Iteration)
@@ -233,9 +266,15 @@ func (ra *ReActAgent) runIteration(ctx context.Context, chans *agent.Channels, h
 		answer = fallbackAnswer
 	}
 	s.FinalAnswer = answer
-	if err := ra.finish(ctx, chans, history, s.Session, turnID, answer); err != nil {
+	if err := ra.finish(ctx, chans, history, s, turnID, answer); err != nil {
 		return false, err
 	}
+	// The answer is recorded only once it has been delivered. finish persists
+	// it and streams it to the user; when the persistence fails the
+	// interaction ends in an error and the user never receives the answer, so
+	// recording it as the interaction output would put a delivered answer in
+	// the trace that the user never saw.
+	s.Answer = answer
 	return true, nil
 }
 
@@ -291,7 +330,7 @@ func (ra *ReActAgent) execTools(ctx context.Context, history *memory.HistoryMemo
 // finish records the answer into history and streams it to the user, closing the
 // content block exactly once.
 
-func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, sessionID string, turnID uint64, answer string) error {
+func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history *memory.HistoryMemory, s *interactionTrace, turnID uint64, answer string) error {
 	if answer != "" {
 		message := ai.NewMessage(ai.RoleModel, nil, ai.NewTextPart(answer))
 		if ra.messageStore != nil {
@@ -301,11 +340,15 @@ func (ra *ReActAgent) finish(ctx context.Context, chans *agent.Channels, history
 			}
 			persistCtx, cancel := persistenceContext(ctx)
 			defer cancel()
-			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, sessionID, turnID, message); err != nil {
-				return fmt.Errorf("failed to persist final answer: %w", err)
+			if err := ra.messageStore.AddHistoryToTurn(persistCtx, access, s.Session, turnID, message); err != nil {
+				s.FinalAnswerPersistenceFailed = true
+				s.Degraded = true
+				s.FallbackReason = schema.DegradationReasonPersistenceUnavailable
+				runtime.GetLogger().Error("Failed to persist final answer",
+					"session_id", s.Session, "turn_id", turnID, "error_type", hooks.ErrorType(err))
 			}
 		} else {
-			history.AddHistory(sessionID, message)
+			history.AddHistory(s.Session, message)
 		}
 	}
 	if chans == nil {

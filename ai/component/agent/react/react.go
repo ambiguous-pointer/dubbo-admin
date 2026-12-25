@@ -29,6 +29,7 @@ import (
 	compcontext "dubbo-admin-ai/component/context"
 	"dubbo-admin-ai/component/hooks"
 	"dubbo-admin-ai/component/memory"
+	"dubbo-admin-ai/component/memory/summary"
 	rt "dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/schema"
 	"dubbo-admin-ai/security"
@@ -45,6 +46,10 @@ import (
 // per-interaction state lives in the Channels/history reached through Interact,
 // not on the agent.
 type ReActAgent struct {
+	memoryStore      conversationstore.ExplicitMemoryStore
+	summaryService   *summary.Service
+	summaryStore     conversationstore.SummaryStore
+	summaryCompiler  *compcontext.Compiler
 	compiler         *compcontext.Compiler
 	compilationStore conversationstore.CompilationStore
 	compilerSpec     AgentSpec
@@ -65,6 +70,10 @@ type ReActAgent struct {
 	contextWindowTurns int
 	callTimeout        time.Duration
 	bufferSize         int
+	temperature        float64
+	topP               float64
+	maxTokens          int
+	toolDescriptions   map[string]string
 	lifecycleMu        sync.Mutex
 	stopping           bool
 	active             map[string]context.CancelFunc
@@ -109,6 +118,9 @@ func (w *templateWarningSet) first(key string) bool {
 }
 
 type interactionState struct {
+	matchContext  conversationstore.MatchContext
+	usedMemory    []conversationstore.MemoryDependency
+	summaryResult summary.Result
 	turns         []conversationstore.TurnContext
 	sessionTenant string
 	sessionOwner  string
@@ -155,6 +167,19 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		bufferSize:         max(spec.ChannelBufferSize, 1),
 		templateWarnings:   &templateWarningSet{seen: map[string]struct{}{}},
 	}
+	ra.temperature = spec.Temperature
+	ra.topP = spec.TopP
+	ra.maxTokens = spec.MaxTokens
+	ra.toolDescriptions = make(map[string]string, len(toolRefs))
+	for _, ref := range toolRefs {
+		tool := genkit.LookupTool(g, ref.Name())
+		if tool == nil {
+			continue
+		}
+		if definition := tool.Definition(); definition != nil && definition.Description != "" {
+			ra.toolDescriptions[ref.Name()] = definition.Description
+		}
+	}
 
 	var ok bool
 	ra.compilationStore, ok = messageStore.(conversationstore.CompilationStore)
@@ -162,6 +187,12 @@ func NewReActAgentWithStore(g *genkit.Genkit, messageStore conversationstore.Mes
 		return nil, fmt.Errorf("conversation store does not support context compilation")
 	}
 	if err := ra.initCompiler(spec, toolRefs); err != nil {
+		return nil, err
+	}
+	if err := ra.initSummary(spec); err != nil {
+		return nil, err
+	}
+	if err := ra.initMemory(spec); err != nil {
 		return nil, err
 	}
 	return ra, nil
@@ -184,9 +215,11 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		return chans
 	}
 	interactionStartedAt := time.Now()
+	interactionCtx = context.WithValue(interactionCtx, interactionTraceIDContextKey, interactionID)
 	interactionCtx = emitHook(ra.hookManager, interactionCtx, hooks.State{
 		Event:         hooks.EventInteractionStart,
 		InteractionID: interactionID,
+		Model:         ra.model,
 		SessionID:     sessionID,
 		Iteration:     0,
 		StartedAt:     interactionStartedAt,
@@ -225,6 +258,7 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 					SessionID:     sessionID,
 					Error:         hooks.ErrorMessage(interactionErr),
 					ErrorType:     hooks.ErrorType(interactionErr),
+					ErrorCode:     errorCode(interactionErr),
 					StartedAt:     interactionStartedAt,
 					EndedAt:       endedAt,
 				}
@@ -257,16 +291,30 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			endState := hooks.State{
 				Event:         hooks.EventInteractionEnd,
 				InteractionID: interactionID,
+				Model:         ra.model,
 				SessionID:     sessionID,
 				Error:         hooks.ErrorMessage(interactionErr),
 				ErrorType:     hooks.ErrorType(interactionErr),
+				ErrorCode:     errorCode(interactionErr),
 				StartedAt:     interactionStartedAt,
 				EndedAt:       endedAt,
 			}
-			if interactionState != nil && interactionState.Usage != nil {
-				endState.InputTokens = interactionState.Usage.InputTokens
-				endState.OutputTokens = interactionState.Usage.OutputTokens
-				endState.TotalTokens = interactionState.Usage.TotalTokens
+			if interactionState != nil {
+				// The agent span closes here, so this is the only point where
+				// the whole conversation and the final answer are both known.
+				// Backends read the trace input and output from the trace root,
+				// so they are attached to the span that closes it.
+				endState = withHookInput(ra.hookManager, hooks.EventInteractionEnd, "", endState, func() any {
+					return genAIInputMessages(interactionState.Conversation)
+				})
+				endState = withHookOutput(ra.hookManager, hooks.EventInteractionEnd, "", endState, func() any {
+					return genAIAssistantMessages(interactionState.Answer)
+				})
+				if interactionState.Usage != nil {
+					endState.InputTokens = interactionState.Usage.InputTokens
+					endState.OutputTokens = interactionState.Usage.OutputTokens
+					endState.TotalTokens = interactionState.Usage.TotalTokens
+				}
 			}
 			emitHook(ra.hookManager, interactionCtx, endState)
 			chans.Close()
@@ -299,6 +347,8 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 		interactionState = &interactionTrace{
 			InteractionID: interactionID, Session: sessionID,
 			Model: ra.model, hookManager: ra.hookManager, Usage: &ai.GenerationUsage{},
+			Temperature: ra.temperature, TopP: ra.topP, MaxTokens: ra.maxTokens,
+			ToolDescriptions: ra.toolDescriptions,
 		}
 		usage, err := ra.run(ctx, chans, state, interactionState)
 		if err != nil {
@@ -307,29 +357,45 @@ func (ra *ReActAgent) Interact(parent context.Context, input *schema.UserInput, 
 			return
 		}
 		if ra.messageStore != nil {
-			// The interaction lease spans the whole model/tool loop, so the final
-			// commit must not inherit a budget created when the interaction began.
 			persistCtx, persistCancel := persistenceContext(ctx)
 			var completeErr error
-			if state.prepared {
+			switch {
+			case interactionState.FinalAnswerPersistenceFailed && !state.prepared:
+				// A legacy Turn has no Interaction.Result fallback. Abort its partial
+				// history so the next request cannot inherit consecutive user messages.
+				completeErr = ra.messageStore.AbortTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
+			case state.prepared:
+				if interactionState.FinalAnswerPersistenceFailed {
+					persistCtx = conversationstore.WithFinalAnswerRepair(persistCtx)
+				}
 				completeErr = ra.messageStore.CompleteInteraction(persistCtx, state.access, sessionID, state.interactionID, state.turnID, interactionState.FinalAnswer)
-			} else {
+			default:
 				completeErr = ra.messageStore.NextTurnForTurn(persistCtx, state.access, sessionID, state.turnID)
 			}
 			persistCancel()
 			if completeErr != nil {
-				interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
-				chans.ErrorChan <- interactionErr
-				return
+				if !interactionState.FinalAnswerPersistenceFailed {
+					interactionErr = fmt.Errorf("failed to complete turn: %w", completeErr)
+					chans.ErrorChan <- interactionErr
+					return
+				}
+				rt.GetLogger().Error("Failed to finalize turn after final answer persistence failure",
+					"session_id", sessionID, "turn_id", state.turnID, "error_type", hooks.ErrorType(completeErr))
+			} else {
+				completed = true
 			}
-			completed = true
 		} else if history, ok := ctx.Value(memory.ChatHistoryKey).(*memory.HistoryMemory); ok {
 			history.NextTurn(sessionID)
 		}
 		if usage == nil {
 			usage = &ai.GenerationUsage{}
 		}
-		chans.Send(schema.StreamFinal(&schema.Observation{UsageInfo: usage}))
+		final := &schema.Observation{UsageInfo: usage}
+		if interactionState.FinalAnswerPersistenceFailed {
+			final.Degraded = true
+			final.DegradationReason = schema.DegradationReasonPersistenceUnavailable
+		}
+		chans.Send(schema.StreamFinal(final))
 
 	}()
 	return chans
@@ -411,6 +477,10 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 	if input == nil {
 		return nil, nil, errors.New("nil input")
 	}
+	match, matchErr := conversationstore.NormalizeMatchContext(input.MatchContext)
+	if matchErr != nil {
+		return nil, nil, matchErr
+	}
 	if ra.messageStore != nil {
 		access, err := security.AccessContextFromContext(parent)
 		if err != nil {
@@ -461,6 +531,7 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			return nil, nil, fmt.Errorf("failed to load conversation context: %w", err)
 		}
 		state := &interactionState{access: access, turnID: turnID, interactionID: interactionID, prepared: isPrepared, messages: messages}
+		state.matchContext = match
 		if ra.compiler != nil {
 			state.templateRef, err = ra.compilationStore.PinTemplate(parent, access, sessionID, ra.templateRef)
 			if err == nil && state.templateRef != ra.templateRef && ra.templateWarnings.first(sessionID+"\x00"+state.templateRef) {
@@ -486,6 +557,36 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 			}
 			if err == nil {
 				state.recovery, err = ra.compilationStore.RecoveryToolBatches(parent, access, sessionID, turnID, conversationstore.MaxRecoveryToolBatches, min(conversationstore.MaxToolBatchBytes, ra.compilerSpec.MaxCollectBytes))
+			}
+			if err == nil && ra.summaryService != nil && ra.compilerSpec.ContextCompilerMode != "minimal" {
+				summaryInteractionID := interactionID
+				if summaryInteractionID == "" {
+					summaryInteractionID, _ = parent.Value(interactionTraceIDContextKey).(string)
+				}
+				if summaryInteractionID == "" {
+					summaryInteractionID = fmt.Sprintf("turn:%s:%d", sessionID, turnID)
+				}
+				// Reject mandatory overflow before spending even an auxiliary model call.
+				var preflight *compcontext.CompiledRequest
+				preflight, err = ra.compile(parent, state, &interactionTrace{Session: sessionID, InteractionID: summaryInteractionID}, ra.maxIterations <= 1)
+				if err == nil {
+					keep := ra.contextWindowTurns
+					included := 0
+					omitted := false
+					for _, d := range preflight.Report.Decisions {
+						if d.SourceID == "history" {
+							if d.Status == "omitted" || d.Status == "rejected" {
+								omitted = true
+							} else {
+								included++
+							}
+						}
+					}
+					if omitted {
+						keep = min(keep, included)
+					}
+					state.summaryResult, err = ra.summaryService.Advance(parent, access, sessionID, summaryInteractionID, turnID, keep)
+				}
 			}
 			if err != nil {
 				if errors.Is(err, conversationstore.ErrResourceExhausted) {
@@ -528,8 +629,9 @@ func (ra *ReActAgent) newInteraction(parent context.Context, input *schema.UserI
 type contextKey string
 
 const (
-	sessionIDContextKey contextKey = "session"
-	turnIDContextKey    contextKey = "turn"
+	interactionTraceIDContextKey contextKey = "interaction_trace_id"
+	sessionIDContextKey          contextKey = "session"
+	turnIDContextKey             contextKey = "turn"
 )
 
 // GetMemory returns the agent's chat history store, or nil if it cannot be

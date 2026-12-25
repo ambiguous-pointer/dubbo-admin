@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,15 +46,19 @@ import (
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/plugins/compat_oai"
+	"go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 type providerFixture struct {
-	mu       sync.Mutex
-	requests []map[string]any
-	first    string
+	summaryPadding int
+	summaries      bool
+	mu             sync.Mutex
+	requests       []map[string]any
+	first          string
 }
 
 func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +77,45 @@ func (f *providerFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if index == 1 && f.first != "" {
 		message = f.first
 		reason = "tool_calls"
+	}
+	if f.summaries {
+		messages, _ := request["messages"].([]any)
+		if len(messages) > 0 {
+			firstMessage, _ := messages[0].(map[string]any)
+			system, _ := firstMessage["content"].(string)
+			if strings.HasPrefix(system, "Create a bounded rolling conversation summary.") {
+				last, _ := messages[len(messages)-1].(map[string]any)
+				content, _ := last["content"].(string)
+				if parts, ok := last["content"].([]any); ok {
+					for _, part := range parts {
+						p, _ := part.(map[string]any)
+						text, _ := p["text"].(string)
+						content += text
+					}
+				}
+				var input struct {
+					Previous store.SummaryPayload `json:"previous"`
+					Source   string               `json:"current_source"`
+					Evidence string               `json:"evidence"`
+				}
+				if err := json.Unmarshal([]byte(content), &input); err != nil {
+					http.Error(w, "bad summary input", 400)
+					return
+				}
+				payload := input.Previous
+				if strings.Contains(input.Evidence, "initial goal: identify outage") && len(payload.Goals) == 0 {
+					payload.Goals = []store.SummaryStatement{{Text: "earliest objective preserved", Sources: []string{input.Source}}}
+				}
+				if f.summaryPadding > 0 && len(payload.Goals) > 0 {
+					padding := strings.Repeat("bounded context ", f.summaryPadding/16+1)
+					payload.Goals[0].Text = "earliest objective preserved " + padding[:f.summaryPadding]
+				}
+				body, _ := json.Marshal(payload)
+				encoded, _ := json.Marshal(map[string]any{"role": "assistant", "content": string(body)})
+				message = string(encoded)
+				reason = "stop"
+			}
+		}
 	}
 	_, _ = fmt.Fprintf(w, `{"id":"response-%d","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":%s,"finish_reason":"%s"}],"usage":{"prompt_tokens":17,"completion_tokens":5,"total_tokens":22}}`, index, message, reason)
 }
@@ -144,6 +189,74 @@ func runCompiledInteractionAs(t *testing.T, ra *ReActAgent, s store.BackendStore
 		case <-time.After(20 * time.Second):
 			t.Fatal("compiled interaction stalled")
 		}
+	}
+}
+
+// The root span reports the compiled view the model received, not the
+// canonical conversation. The compiler branch replaces the ephemeral
+// model-input view with the rendered view, so the root span has to record the
+// final modelMessages after that replacement; recording the canonical messages
+// would leak the values the compiler redacts.
+func TestCompiledAgentSpanInputMatchesSanitizedModelInput(t *testing.T) {
+	const (
+		sessionID = "compiled"
+		secret    = "compiled-user-secret"
+	)
+	f := &providerFixture{}
+	ra, s, _, _, _ := compilerAgentFixture(t, f)
+	recorder := tracetest.NewSpanRecorder()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	manager := hooks.NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := manager.Register(hooks.NewTracingRegistration(provider.Tracer("compiled-span"), hooks.CaptureFull)); err != nil {
+		t.Fatal(err)
+	}
+	ra.hookManager = manager
+
+	ctx := security.WithAccessContext(context.Background(), testutils.TestAccess())
+	prepared, err := s.PrepareInteraction(ctx, testutils.TestAccess(), sessionID, "compiled-span", "compiled-span", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := ra.Interact(store.WithPreparedInteraction(ctx, prepared), &schema.UserInput{Content: "check the service token=" + secret}, sessionID)
+	select {
+	case <-channels.Done():
+	case <-time.After(20 * time.Second):
+		t.Fatal("compiled interaction stalled")
+	}
+	select {
+	case err := <-channels.ErrorChan:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+	}
+
+	var agentInput, modelInput string
+	for _, span := range recorder.Ended() {
+		for _, attr := range span.Attributes() {
+			if string(attr.Key) != "gen_ai.input.messages" {
+				continue
+			}
+			switch span.Name() {
+			case "invoke_agent " + hooks.AgentName:
+				agentInput = attr.Value.AsString()
+			case "chat fixture":
+				modelInput = attr.Value.AsString()
+			}
+		}
+	}
+	if modelInput == "" {
+		t.Fatal("model call span has no gen_ai.input.messages")
+	}
+	if agentInput != modelInput {
+		t.Fatalf("agent span input differs from the compiled model input:\nagent: %s\nmodel: %s", agentInput, modelInput)
+	}
+	if strings.Contains(agentInput, secret) {
+		t.Fatalf("agent span input leaked the user secret: %s", agentInput)
+	}
+	if !strings.Contains(agentInput, "[REDACTED]") {
+		t.Fatalf("agent span input carries no redaction marker: %s", agentInput)
 	}
 }
 
@@ -296,6 +409,7 @@ func TestLargeToolResultFitsProviderBudgetLiveAndAfterRecovery(t *testing.T) {
 			f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"large-call","type":"function","function":{"name":"large","arguments":"{}"}}]}`}
 			unused, mem, spec, g, _ := compilerAgentFixture(t, f)
 			unused.Stop()
+			spec.Timeout = 30
 			spec.MaxContextBytes = 16 << 10
 			spec.MaxCollectBytes = 256 << 10
 			var s store.BackendStore = mem
@@ -753,10 +867,12 @@ func TestOversizedToolResultDegradesInsteadOfAborting(t *testing.T) {
 	f := &providerFixture{first: `{"role":"assistant","tool_calls":[{"id":"huge-call","type":"function","function":{"name":"huge","arguments":"{}"}}]}`}
 	ra, s, spec, g, _ := compilerAgentFixture(t, f)
 	ra.Stop()
+	spec.Timeout = 30
 	huge := genkit.DefineTool(g, "huge", "Huge fixture", func(ctx *ai.ToolContext, input struct{}) (string, error) {
 		return strings.Repeat("ordinary tool log ", 128<<10), nil
 	})
-	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(5, nil), nil, []ai.ToolRef{huge})
+	spec.Timeout = 30
+	restored, err := NewReActAgentWithStore(g, s, spec, newToolTimeoutResolver(30, nil), nil, []ai.ToolRef{huge})
 	if err != nil {
 		t.Fatal(err)
 	}

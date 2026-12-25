@@ -1,3 +1,18 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Built-in hook instances are registered once at startup.
 # Omit events/tools to subscribe to all supported events/tools.
 # Use enabled: false for an instance, or spec: {hooks: []} to disable all.
@@ -29,10 +44,20 @@ spec:
         level: info
     - name: otel-tracing
       type: tracing
-      enabled: false
+      enabled: true
       # Tracing always subscribes to all lifecycle events and all tools.
       config:
         protocol: grpc
-        service_name: dubbo-admin-ai
+        service_name: dubbo-admin-ai-1616
         sample_ratio: 1.0
-        capture_content: none
+        # Content capture policy: none | truncated | full.
+        # This review/testing branch defaults to full, so model messages, tool
+        # arguments/results, Genkit input/output and exception messages follow
+        # the policy below instead of being dropped.
+        capture_content: full
+        # Reasoning (thinking) policy, independent of capture_content:
+        # none | truncated | full. Defaults to full on this branch; it has no
+        # effect while capture_content is none.
+        capture_reasoning: full
+        # Genkit's own action spans: keep | drop.
+        genkit_spans: keep
