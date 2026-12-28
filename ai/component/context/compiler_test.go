@@ -743,3 +743,102 @@ func TestLargeToolResultsAreBoundedBeforeRequestBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimePolicyIsGatedByFinalToolsAndBudgeted(t *testing.T) {
+	c, req := fixture(t)
+	req.Turns = req.Turns[1:] // keep only the mandatory current input
+	req.Tools = []Tool{{Name: "lookup"}, {Name: "search_skills"}}
+
+	baseline, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.RuntimePolicy = "Runtime skill rules and catalog"
+	req.RuntimePolicyTools = []string{"lookup"}
+	withPolicy, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(withPolicy.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime policy was not appended: %q", withPolicy.Messages[0].Text)
+	}
+	if withPolicy.Report.InputTokens <= baseline.Report.InputTokens {
+		t.Fatalf("runtime policy was not included in the input budget: %d <= %d", withPolicy.Report.InputTokens, baseline.Report.InputTokens)
+	}
+
+	req.RuntimePolicyTools = []string{"lookup", "missing_skill_tool"}
+	gated, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gated.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime policy was appended without its required tools: %q", gated.Messages[0].Text)
+	}
+	if gated.Report.InputTokens != baseline.Report.InputTokens {
+		t.Fatalf("omitted runtime policy still consumed budget: %d != %d", gated.Report.InputTokens, baseline.Report.InputTokens)
+	}
+
+	req.RuntimePolicyTools = []string{"lookup"}
+	req.Phase = "answer"
+	answer, err := c.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(answer.Messages[0].Text, "Runtime skill rules and catalog") {
+		t.Fatalf("runtime act policy leaked into the answer phase: %q", answer.Messages[0].Text)
+	}
+
+	req.Phase = "act"
+	req.ContextTokens = withPolicy.Report.InputTokens + req.OutputTokens + req.SafetyMargin - 1
+	if _, err := c.Compile(context.Background(), req); !errors.Is(err, ErrMandatoryBudget) {
+		t.Fatalf("runtime policy overflow did not fail mandatory budget: %v", err)
+	}
+}
+
+func TestCompileToolEvidencePreservesLargeIntegerIdentifiers(t *testing.T) {
+	const identifier = "9007199254740993"
+	const rounded = "9007199254740992"
+	for _, status := range []string{"succeeded", "pending"} {
+		t.Run(status, func(t *testing.T) {
+			c, req := fixture(t)
+			req.ContextTokens = 100000
+			req.MaxBytes = 8 << 20
+			req.MaxCollectBytes = 8 << 20
+			req.Turns[1].Batches = []store.ToolBatch{{
+				ID: "batch", SessionID: "session", TurnID: 2, TenantID: "tenant", OwnerID: "owner",
+				Version: 1, SchemaVersion: "v1",
+				Calls: []store.ToolCall{{
+					ID: "call-1", Name: "lookup", Status: status,
+					Input:  json.RawMessage(`{"resource_id":` + identifier + `}`),
+					Output: json.RawMessage(`{"resource_id":` + identifier + `}`),
+				}},
+			}}
+			out, err := c.Compile(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rendered := string(JSON(out.Messages))
+			if !strings.Contains(rendered, identifier) || strings.Contains(rendered, rounded) {
+				t.Fatalf("large identifier changed during compilation: %s", rendered)
+			}
+			if status == "succeeded" {
+				var sawRequest, sawResponse bool
+				for _, message := range out.Messages {
+					for _, call := range message.Requests {
+						if strings.Contains(string(call.Input), identifier) {
+							sawRequest = true
+						}
+					}
+					for _, call := range message.Responses {
+						if strings.Contains(string(call.Output), identifier) {
+							sawResponse = true
+						}
+					}
+				}
+				if !sawRequest || !sawResponse {
+					t.Fatalf("tool request or response lost the identifier: %+v", out.Messages)
+				}
+			}
+		})
+	}
+}

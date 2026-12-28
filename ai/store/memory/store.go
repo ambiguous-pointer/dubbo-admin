@@ -43,6 +43,7 @@ type turn struct {
 	interactionID   string
 	status          string
 	createdAt       time.Time
+	lastMessageAt   time.Time
 	orderedMessages []*ai.Message
 }
 
@@ -58,6 +59,7 @@ type sessionHistory struct {
 
 // MemoryStore is the in-process implementation of the conversation Store.
 type MemoryStore struct {
+	explicitMemory     map[string]conversationstore.MemoryLedger
 	summaryTurns       map[string]map[uint64]uint64
 	summaryChecks      map[string]map[string]conversationstore.SummaryInspection
 	summaryHistory     map[string][]conversationstore.HistoryEntry
@@ -477,6 +479,7 @@ func afterCleanupCursor(at time.Time, tenant, id string, cursor conversationstor
 }
 
 func (m *MemoryStore) enqueueCleanupLocked(session conversationstore.Session) {
+	m.deleteSessionMemoriesLocked(session)
 	canonicalID := "session:" + session.ID
 	if _, exists := m.cleanupJobs[canonicalID]; exists {
 		return
@@ -852,10 +855,35 @@ func (m *MemoryStore) PrepareInteraction(ctx context.Context, access security.Ac
 	return &conversationstore.PreparedInteraction{InteractionID: interaction.ID, TurnID: interaction.TurnID}, nil
 }
 
+// A standalone turn has no interaction lease. Its most recent message,
+// or BeginTurn for an empty turn, is its last sign of activity.
+func (m *MemoryStore) releaseIdleTurnsLocked(sessionID string, now time.Time) error {
+	history := m.history[sessionID]
+	if history == nil {
+		return nil
+	}
+	cutoff := now.Add(-m.lifecycle.InteractionLease)
+	for id, turn := range history.active {
+		if turn.interactionID != "" {
+			continue
+		}
+		if turn.createdAt.After(cutoff) || turn.lastMessageAt.After(cutoff) {
+			return conversationstore.ErrSessionBusy
+		}
+		m.recordSummaryHistoryLocked(sessionID, id, conversationstore.InteractionStatusFailed)
+		delete(history.active, id)
+		m.pruneReleasedToolBatchesLocked(sessionID)
+	}
+	return nil
+}
+
 // releaseExpiredInteractionLocked guards both new requests and retries. The
 // caller replaces its own expired Turn; only a different holder is reclaimed here.
 func (m *MemoryStore) releaseExpiredInteractionLocked(sessionID, retryID string, now time.Time) error {
 	activeID := m.activeInteractions[sessionID]
+	if err := m.releaseIdleTurnsLocked(sessionID, now); err != nil {
+		return err
+	}
 	if activeID == "" || activeID == retryID {
 		return nil
 	}
@@ -895,12 +923,29 @@ func (m *MemoryStore) CompleteInteraction(ctx context.Context, access security.A
 	if !ok {
 		return conversationstore.ErrTurnNotFound
 	}
+	messages := active.messages()
+	repair := conversationstore.FinalAnswerRepairRequested(ctx) && result != "" &&
+		(len(messages) == 0 || messages[len(messages)-1].Role != ai.RoleModel || messages[len(messages)-1].Text() != result)
+	var repairEvents int
+	var repairBytes int64
+	if repair {
+		var err error
+		repairEvents, repairBytes, err = messageBatchUsage([]*ai.Message{ai.NewModelTextMessage(result)})
+		if err != nil {
+			return err
+		}
+	}
 	resultBytes := int64(len([]byte(result)))
-	if m.entityCountLocked()+1 > m.quota.MaxInMemoryEntities {
+	if m.entityCountLocked()+1+repairEvents > m.quota.MaxInMemoryEntities {
 		return conversationstore.ErrResourceExhausted
 	}
-	if m.sessionBytesLocked(sessionID)+resultBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(access.Subject.TenantID)+resultBytes > m.quota.MaxTenantBytes {
+	if m.sessionBytesLocked(sessionID)+resultBytes+repairBytes > m.quota.MaxSessionBytes || m.tenantBytesLocked(access.Subject.TenantID)+resultBytes+repairBytes > m.quota.MaxTenantBytes {
 		return conversationstore.ErrResourceExhausted
+	}
+	if repair {
+		if err := appendMessages(active, ai.NewModelTextMessage(result)); err != nil {
+			return err
+		}
 	}
 	now := time.Now()
 	active.status = conversationstore.InteractionStatusCompleted
@@ -961,6 +1006,9 @@ func (m *MemoryStore) BeginTurn(ctx context.Context, access security.AccessConte
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.validateSessionLocked(access, sessionID); err != nil {
+		return 0, err
+	}
+	if err := m.releaseIdleTurnsLocked(sessionID, time.Now()); err != nil {
 		return 0, err
 	}
 	history := m.ensureHistoryLocked(sessionID)
@@ -1035,6 +1083,12 @@ func messageBatchUsage(messages []*ai.Message) (int, int64, error) {
 
 func (m *MemoryStore) sessionBytesLocked(sessionID string) int64 {
 	total := int64(len(m.summaryChecks[sessionID])) * conversationstore.SummaryInspectionBytes
+	for _, entry := range m.summaryHistory[sessionID] {
+		if len(entry.Dependencies) > 0 {
+			b, _ := json.Marshal(entry.Dependencies)
+			total += int64(len(b))
+		}
+	}
 	if v, ok := m.summaries[sessionID]; ok {
 		b, _ := json.Marshal(v)
 		total += int64(len(b))
@@ -1051,9 +1105,18 @@ func (m *MemoryStore) sessionBytesLocked(sessionID string) int64 {
 	}
 	turns := append([]*turn(nil), history.history...)
 	for _, active := range history.active {
+		// Reserve the terminal journal's dependency copy before completion.
+		if len(active.dependencies) > 0 {
+			b, _ := json.Marshal(active.dependencies)
+			total += int64(len(b))
+		}
 		turns = append(turns, active)
 	}
 	for _, current := range turns {
+		if len(current.dependencies) > 0 {
+			b, _ := json.Marshal(current.dependencies)
+			total += int64(len(b))
+		}
 		for _, message := range current.messages() {
 			payload, _ := json.Marshal(message)
 			total += int64(len(payload))
@@ -1069,6 +1132,11 @@ func (m *MemoryStore) sessionBytesLocked(sessionID string) int64 {
 
 func (m *MemoryStore) tenantBytesLocked(tenantID string) int64 {
 	var total int64
+	for _, l := range m.explicitMemory {
+		if l.TenantID == tenantID {
+			total += conversationstore.MemoryContentBytes(l)
+		}
+	}
 	for id, session := range m.sessions {
 		if session.TenantID == tenantID {
 			total += m.sessionBytesLocked(id)
@@ -1084,6 +1152,9 @@ func (m *MemoryStore) entityCountLocked() int {
 			continue
 		}
 		total++
+	}
+	for _, l := range m.explicitMemory {
+		total += 1 + len(l.Records)
 	}
 	total += len(m.summaries)
 	for _, checks := range m.summaryChecks {
@@ -1407,7 +1478,10 @@ func appendMessages(active *turn, messages ...*ai.Message) error {
 		ordered = append(ordered, copy)
 	}
 	// Mutate the Turn only after the complete input batch has been cloned.
-	active.orderedMessages = append(active.orderedMessages, ordered...)
+	if len(ordered) > 0 {
+		active.orderedMessages = append(active.orderedMessages, ordered...)
+		active.lastMessageAt = time.Now()
+	}
 	return nil
 }
 
@@ -1420,7 +1494,7 @@ func cloneMessage(message *ai.Message) (*ai.Message, error) {
 		return nil, err
 	}
 	var copy ai.Message
-	if err := json.Unmarshal(data, &copy); err != nil {
+	if err := conversationstore.DecodeJSON(data, &copy); err != nil {
 		return nil, err
 	}
 	return &copy, nil

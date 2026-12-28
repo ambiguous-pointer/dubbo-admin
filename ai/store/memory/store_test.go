@@ -29,9 +29,44 @@ import (
 
 	"dubbo-admin-ai/security"
 	conversationstore "dubbo-admin-ai/store"
+	storetest "dubbo-admin-ai/store/test"
 
 	"github.com/firebase/genkit/go/ai"
 )
+
+func TestMemoryStore_ExplicitMemoryQuotaRelease(t *testing.T) {
+	storetest.RunExplicitMemoryQuotaReleaseTests(t, func() conversationstore.BackendStore {
+		return NewMemoryStore()
+	}, func(t *testing.T, backend conversationstore.BackendStore, _ security.AccessContext) {
+		backend.(*MemoryStore).quota.MaxTenantBytes = 1
+	})
+}
+
+func TestMemoryStore_RecordTurnMemoryDependenciesIgnoresEmptyInput(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	if err := s.Create(ctx, access, &conversationstore.Session{ID: "empty-dependencies", TenantID: "tenant", OwnerID: "owner", Version: 1, Status: conversationstore.SessionStatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.PrepareInteraction(ctx, access, "empty-dependencies", "empty", "empty", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.sessionBytesLocked("empty-dependencies")
+	if err := s.RecordTurnMemoryDependencies(ctx, access, "empty-dependencies", prepared.TurnID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after := s.sessionBytesLocked("empty-dependencies"); after != before {
+		t.Fatalf("empty dependencies changed session bytes: before=%d after=%d", before, after)
+	}
+	if dependencies := s.history["empty-dependencies"].active[prepared.TurnID].dependencies; len(dependencies) != 0 {
+		t.Fatalf("empty dependencies = %+v", dependencies)
+	}
+	if err := s.RecordTurnMemoryDependencies(ctx, access, "empty-dependencies", prepared.TurnID+1, nil); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+		t.Fatalf("empty dependencies skipped active Turn validation: %v", err)
+	}
+}
 
 func TestAuditRecordsRetainCallIdentifiers(t *testing.T) {
 	s := NewMemoryStore()
@@ -492,6 +527,24 @@ func TestPrepareInteractionRetryPrunesReleasedToolBatches(t *testing.T) {
 	}
 }
 
+func TestCloneMessagePreservesMetadataIntegerPrecision(t *testing.T) {
+	original := ai.NewMessage(ai.RoleUser, map[string]any{"resourceId": int64(9007199254740993)})
+	cloned, err := cloneMessage(original)
+	if err != nil {
+		t.Fatalf("cloneMessage() error = %v", err)
+	}
+	if got := cloned.Metadata["resourceId"]; got != json.Number("9007199254740993") {
+		t.Fatalf("cloned metadata resourceId = %#v, want json.Number(9007199254740993)", got)
+	}
+	clonedJSON, err := json.Marshal(cloned)
+	if err != nil {
+		t.Fatalf("marshal cloned message error = %v", err)
+	}
+	if !strings.Contains(string(clonedJSON), "9007199254740993") {
+		t.Fatalf("cloned message JSON = %s, want resourceId 9007199254740993 preserved", clonedJSON)
+	}
+}
+
 func TestSummarySnapshotRequiresBoundRunningInteraction(t *testing.T) {
 	for _, scenario := range []string{"valid", "missing", "wrong session", "wrong turn", "not running", "expired"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -533,5 +586,41 @@ func TestSummarySnapshotRequiresBoundRunningInteraction(t *testing.T) {
 				t.Fatalf("OpenHistorySnapshot() error = %v, want ErrContextConflict", err)
 			}
 		})
+	}
+}
+
+func TestMemoryStore_StandaloneTurnLease(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	access := security.MustAccessContext(security.Subject{TenantID: "tenant", UserID: "owner", AuthMethod: security.AuthMethodStatic})
+	now := time.Now()
+	sess := &conversationstore.Session{ID: "unclaimed", TenantID: "tenant", OwnerID: "owner", Version: 1, CreatedAt: now, UpdatedAt: now, Status: conversationstore.SessionStatusActive}
+	if err := s.Create(ctx, access, sess); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.BeginTurn(ctx, access, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginTurn(ctx, access, sess.ID); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("fresh turn must remain busy: %v", err)
+	}
+	created := now.Add(-s.lifecycle.InteractionLease - time.Hour)
+	s.history[sess.ID].active[turn].createdAt = created
+	if err := s.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewUserTextMessage("still active")); err != nil {
+		t.Fatal(err)
+	}
+	if !s.history[sess.ID].active[turn].createdAt.Equal(created) {
+		t.Fatal("appending a message changed the turn creation time")
+	}
+	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); !errors.Is(err, conversationstore.ErrSessionBusy) {
+		t.Fatalf("recent message must renew the lease: %v", err)
+	}
+	s.history[sess.ID].active[turn].lastMessageAt = now.Add(-s.lifecycle.InteractionLease)
+	if _, err := s.PrepareInteraction(ctx, access, sess.ID, "new", "new", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddHistoryToTurn(ctx, access, sess.ID, turn, ai.NewUserTextMessage("late")); !errors.Is(err, conversationstore.ErrTurnNotFound) {
+		t.Fatalf("idle turn was not reclaimed: %v", err)
 	}
 }

@@ -29,6 +29,8 @@ import (
 	"time"
 
 	comp "dubbo-admin-ai/component/context"
+	compSkill "dubbo-admin-ai/component/skill"
+	toolengine "dubbo-admin-ai/component/tools/engine"
 	"dubbo-admin-ai/security"
 	"dubbo-admin-ai/store"
 	"github.com/firebase/genkit/go/ai"
@@ -48,6 +50,10 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	for key := range spec.TemplateVariables {
 		variables[key] = comp.Variable{Required: true, MaxBytes: 4096}
 	}
+	// The pinned identity carries only versioned static policy. Dynamic skill
+	// rules and the live catalog are assembled per request after tool filtering
+	// (see compile), so catalog or tool-registry changes cannot invalidate a
+	// Session pinned to this template version.
 	t := comp.Template{ID: spec.TemplateID, Version: spec.TemplateVersion, Shared: string(shared), Act: actPolicy, Answer: finalAnswerPolicy, Variables: variables}
 	for _, ref := range refs {
 		allowed := len(spec.AllowedTools) == 0
@@ -65,7 +71,7 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	}
 	templates := []comp.Template{t}
 	for _, file := range spec.TemplateArchiveFiles {
-		data, err := os.ReadFile(file)
+		data, err := os.ReadFile(resolveTemplateArchivePath(spec, file))
 		if err != nil {
 			return err
 		}
@@ -112,6 +118,25 @@ func (ra *ReActAgent) initCompiler(spec *AgentSpec, refs []ai.ToolRef) error {
 	return nil
 }
 
+// resolveTemplateArchivePath keeps archive paths relative to the prompt base
+// when possible, so configuration stays portable when prompt_base_path is
+// rewritten to an absolute path. Absolute paths and existing cwd-relative
+// paths keep their prior behavior.
+func resolveTemplateArchivePath(spec *AgentSpec, file string) string {
+	if filepath.IsAbs(file) {
+		return file
+	}
+	if candidate := filepath.Join(spec.PromptBasePath, file); fileExists(candidate) {
+		return candidate
+	}
+	return file
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *interactionTrace, answer bool) (*comp.CompiledRequest, error) {
 	ctx, cancel := withTimeout(ctx, ra.callTimeout)
 	defer cancel()
@@ -119,8 +144,22 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 	if answer {
 		phase = "answer"
 	}
+	memoryEnabled := ra.compilerSpec.ExplicitMemory.Enabled && ra.compilerSpec.ContextCompilerMode != "minimal"
+	if ra.memoryStore != nil && len(state.usedMemory) > 0 {
+		if err := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, state.usedMemory); err != nil {
+			if !errors.Is(err, store.ErrMemoryDependency) {
+				return nil, err
+			}
+			resetInvalidMemory(state)
+		}
+	}
 	var tools []comp.Tool
 	for _, t := range ra.compiledTools {
+		// The legacy history tool returns canonical messages without transitive
+		// dependency attribution. Context history is now provided by Sources.
+		if memoryEnabled && t.Name == toolengine.GetAllMemoryTool {
+			continue
+		}
 		scope := ra.compilerSpec.ToolRequiredScopes[t.Name]
 		if scope == "" || state.access.Subject.HasScope(scope) {
 			tools = append(tools, t)
@@ -131,7 +170,22 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		Model:          ra.model, Phase: phase, TemplateRef: state.templateRef, Variables: ra.compilerSpec.TemplateVariables, Tools: tools,
 		ContextTokens: ra.compilerSpec.ContextTokens, OutputTokens: ra.compilerSpec.MaxTokens, SafetyMargin: ra.compilerSpec.SafetyMargin, Temperature: ra.compilerSpec.Temperature, TopP: ra.compilerSpec.TopP,
 	}
+	if phase == "act" {
+		request.RuntimePolicy = ra.currentSkillRules()
+		request.RuntimePolicyTools = compSkill.ToolNames()
+	}
 	request.SummaryCalls = state.summaryResult.Calls
+	request.MatchContext = state.matchContext
+	request.MemoryEnabled = memoryEnabled
+	filtered, filterErr := ra.filterMemoryHistory(ctx, state, s.Session)
+	if filterErr != nil {
+		return nil, filterErr
+	}
+	request.Turns = filtered
+	request.Recovery, filterErr = ra.filterMemoryRecovery(ctx, state, s.Session, state.recovery)
+	if filterErr != nil {
+		return nil, filterErr
+	}
 	request.SummaryBacklog = state.summaryResult.Backlog
 	// Refresh state before collection; a stale/removed summary cannot suppress history.
 	if request.Summary != nil && request.Summary.Covered > 0 && ra.summaryStore != nil {
@@ -139,7 +193,7 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		if summaryAccessFailure(readErr) {
 			return nil, readErr
 		}
-		if readErr != nil || current == nil || current.Version != request.Summary.Version {
+		if readErr != nil || current == nil || current.Version != request.Summary.Version || current.Covered != request.Summary.Covered {
 			request.Summary = nil
 			request.SummaryReason = "SUMMARY_VERSION_CHANGED"
 		}
@@ -154,11 +208,39 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		if summaryAccessFailure(readErr) {
 			return nil, readErr
 		}
-		if readErr != nil || current == nil || current.Version != request.Summary.Version {
+		if readErr != nil || current == nil || current.Version != request.Summary.Version || current.Covered != request.Summary.Covered {
 			request.Summary = nil
 			request.SummaryReason = "SUMMARY_VERSION_CHANGED"
+			request.NotAfter = time.Now()
 			result, err = ra.compiler.Compile(ctx, request)
 			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if ra.memoryStore != nil {
+		if depErr := ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, result.Dependencies); depErr != nil {
+			if !errors.Is(depErr, store.ErrMemoryDependency) {
+				return nil, depErr
+			}
+			// One bounded reselection after concurrent invalidation. Drop summary
+			// coverage and rebuild the history view before applying budgets again.
+			request.Summary = nil
+			request.SummaryReason = "MEMORY_VERSION_CHANGED"
+			request.Turns, err = ra.filterMemoryHistory(ctx, state, s.Session)
+			if err != nil {
+				return nil, err
+			}
+			request.Recovery, err = ra.filterMemoryRecovery(ctx, state, s.Session, state.recovery)
+			if err != nil {
+				return nil, err
+			}
+			request.NotAfter = time.Now()
+			result, err = ra.compiler.Compile(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			if err = ra.memoryStore.ValidateMemoryDependencies(ctx, state.access, s.Session, result.Dependencies); err != nil {
 				return nil, err
 			}
 		}
@@ -168,6 +250,13 @@ func (ra *ReActAgent) compile(ctx context.Context, state *interactionState, s *i
 		state.allowedTools[t.Name] = true
 	}
 	return result, nil
+}
+
+func resetInvalidMemory(state *interactionState) {
+	state.usedMemory = nil
+	state.summaryResult.Summary = nil
+	state.summaryResult.Backlog = true
+	state.summaryResult.Reason = "MEMORY_VERSION_CHANGED"
 }
 
 func summaryAccessFailure(err error) bool {
@@ -206,14 +295,14 @@ func (p compiledPrompt) Render(ctx context.Context, input any) (*ai.GenerateActi
 		}
 		for _, call := range m.Requests {
 			var input any
-			if err := json.Unmarshal(call.Input, &input); err != nil {
+			if err := store.DecodeJSONValue(call.Input, &input); err != nil {
 				return nil, err
 			}
 			parts = append(parts, ai.NewToolRequestPart(&ai.ToolRequest{Name: call.Name, Ref: call.ID, Input: input}))
 		}
 		for _, call := range m.Responses {
 			var output any
-			if err := json.Unmarshal(call.Output, &output); err != nil {
+			if err := store.DecodeJSONValue(call.Output, &output); err != nil {
 				return nil, err
 			}
 			parts = append(parts, ai.NewToolResponsePart(&ai.ToolResponse{Name: call.Name, Ref: call.ID, Output: output}))

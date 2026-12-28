@@ -47,6 +47,8 @@ type SourceDescriptor struct {
 	RequiredPermission []string
 }
 type CollectRequest struct {
+	MatchContext    store.MatchContext
+	MemoryEnabled   bool
 	SummaryCalls    int
 	SummaryBacklog  bool
 	Summary         *store.Summary
@@ -69,7 +71,10 @@ type CollectRequest struct {
 	NotBefore       *time.Time
 	NotAfter        time.Time
 }
-type CollectResult struct{ Items []ContextItem }
+type CollectResult struct {
+	Items      []ContextItem
+	ReasonCode string
+}
 
 // Event.Kind expresses canonical provenance, never a caller-selected system role.
 type Event struct {
@@ -78,6 +83,8 @@ type Event struct {
 	Batch *store.ToolBatch
 }
 type ContextItem struct {
+	FilteredReason               string
+	Dependencies                 []store.MemoryDependency
 	SummarySequence              uint64
 	HistoryPrevious              uint64
 	HistorySequence              uint64
@@ -99,6 +106,7 @@ type ContextItem struct {
 
 // SourcePolicy is assigned at registration by the trusted composition root.
 type SourcePolicy struct {
+	MaxTokens int
 	// SummaryDedup permits terminal-position deduplication without treating
 	// recovery details as complete Turns in history omission accounting.
 	SummaryDedup    bool
@@ -141,6 +149,15 @@ type CompileRequest struct {
 	Tools                                     []Tool // already filtered by system/template/caller policy
 	ContextTokens, OutputTokens, SafetyMargin int
 	Temperature, TopP                         float64
+	// RuntimePolicy is server-owned act-phase policy assembled for this request
+	// (for example the current skill catalog and tool instructions). It is
+	// appended after the pinned template rendering, is never part of the
+	// template identity, and is counted by the request budget.
+	RuntimePolicy string
+	// RuntimePolicyTools requires every named tool to survive the template and
+	// runtime filters before RuntimePolicy is appended. An empty list appends
+	// RuntimePolicy unconditionally.
+	RuntimePolicyTools []string
 }
 
 type CompilationDecision struct {
@@ -152,6 +169,7 @@ type CompilationDecision struct {
 	EstimatedTokens                                     int
 }
 type CompilationReport struct {
+	SourceReasons                                                                []string
 	Summary                                                                      *SummaryReport
 	HistoryOmissions                                                             []HistoryOmission
 	ContextTokens                                                                int
@@ -177,6 +195,7 @@ type SummaryReport struct {
 	Backlog, FragmentPending                                 bool
 }
 type CompiledRequest struct {
+	Dependencies                             []store.MemoryDependency
 	ContextTokens                            int
 	Model, Phase, TemplateRef, PolicyVersion string
 	Messages                                 []Message

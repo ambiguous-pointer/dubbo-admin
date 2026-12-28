@@ -35,19 +35,20 @@ import (
 // interactionTrace holds per-interaction hook metadata and token accounting.
 // It does not drive the loop or retain model/tool payloads.
 type interactionTrace struct {
-	ModelCallID    string
-	Compilation    *comp.CompilationReport
-	Session        string
-	InteractionID  string
-	Iteration      int
-	Stage          string
-	Model          string
-	hookManager    *hooks.Manager
-	Usage          *ai.GenerationUsage
-	FallbackUsed   bool
-	FallbackReason string
-	Degraded       bool
-	FinalAnswer    string
+	ModelCallID                  string
+	Compilation                  *comp.CompilationReport
+	Session                      string
+	InteractionID                string
+	Iteration                    int
+	Stage                        string
+	Model                        string
+	hookManager                  *hooks.Manager
+	Usage                        *ai.GenerationUsage
+	FallbackUsed                 bool
+	FallbackReason               string
+	Degraded                     bool
+	FinalAnswer                  string
+	FinalAnswerPersistenceFailed bool
 }
 
 func emitStageEnd(s *interactionTrace, ctx context.Context, startedAt time.Time, err error) {
@@ -107,6 +108,15 @@ func executeModelCall(
 		Model:         s.Model,
 		CallID:        callID,
 		StartedAt:     startedAt,
+	}
+	if messages, ok := input.([]*ai.Message); ok && s.hookManager.HasHooks() {
+		// The compiler puts the rendered system template before the selected context.
+		if s.Compilation != nil && len(messages) > 0 && messages[0].Role == ai.RoleSystem {
+			messages = messages[1:]
+		}
+		startState = startState.WithContextSize(func() hooks.ContextSize {
+			return measureContextSize(messages)
+		})
 	}
 	startState = withHookInput(s.hookManager, hooks.EventModelCallStart, "", startState, func() any {
 		return genAIInputMessages(input)

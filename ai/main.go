@@ -1,3 +1,18 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package main
 
 import (
@@ -17,6 +32,7 @@ import (
 	"dubbo-admin-ai/component/models"
 	compRag "dubbo-admin-ai/component/rag"
 	"dubbo-admin-ai/component/server"
+	"dubbo-admin-ai/component/skill"
 	"dubbo-admin-ai/component/tools"
 	"dubbo-admin-ai/runtime"
 	"dubbo-admin-ai/security"
@@ -38,7 +54,11 @@ func registerFactorys(rt *runtime.Runtime) {
 	// RAG components (depend on models)
 	rt.RegisterFactory("rag", compRag.RAGFactory)
 
-	// Tools components (depend on models, memory, rag)
+	// Skill components (depend on nothing, but the tools and the agent read
+	// the catalog, so they must be initialized first)
+	rt.RegisterFactory("skill", skill.SkillFactory)
+
+	// Tools components (depend on models, memory, rag, skill)
 	rt.RegisterFactory("tools", tools.ToolsFactory)
 
 	// Agent components (depend on tools, rag)
